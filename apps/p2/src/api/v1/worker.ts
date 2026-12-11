@@ -2,6 +2,8 @@
 // Harness, extensions, the worker process), Durable commit helpers, conversation stats, tool requirements and plugins'
 // skills, and pi-telemetry's trace renderer (a trace as text, for tools that hand traces to the agent).
 export { renderTrace } from "@earendil-works/pi-telemetry/render";
+export { TurnHistory } from "../../../../../packages/coding-agent/src/extensions/turn-changes/history.ts";
+export { RestoreService } from "../../../../../packages/coding-agent/src/extensions/turn-changes/restore.ts";
 export * from "../../runtime/commits.ts";
 export * from "../../runtime/conversation-stats.ts";
 export * from "../../runtime/main-conversation.ts";

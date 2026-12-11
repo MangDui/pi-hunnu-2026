@@ -554,7 +554,10 @@ function Thought({ item }: { item: Extract<ChatItem, { type: "thought" }> }) {
  * The agent's answer: the last text of its turn, as prose, with Copy, Branch, Reply and its time once complete; a stop,
  * an error or the length limit below it.
  */
+export const AnswerFooter = createContext<((entry: number) => ReactNode) | undefined>(undefined);
+
 const Answer = memo(function Answer({ item }: { item: Extract<ChatItem, { type: "answer" }> }) {
+	const footer = useContext(AnswerFooter);
 	const reply = useReply(item.streaming ? undefined : item.entryId, "Pi");
 	const branch = useContext(BranchFrom);
 	const { message, entryId } = item;
@@ -584,6 +587,7 @@ const Answer = memo(function Answer({ item }: { item: Extract<ChatItem, { type: 
 					)}
 				</div>
 			)}
+			{!item.streaming && entryId !== undefined && footer?.(entryId)}
 			{hasNotice(message, item.streaming) && (
 				<div className={`notice ${message.stopReason === "aborted" ? "stopped" : "error"}`}>
 					{message.stopReason === "aborted"
