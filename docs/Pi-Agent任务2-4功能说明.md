@@ -12,16 +12,61 @@
 
 **选择目标时要看时间点。** 如果第三轮开始前曾手动回退过文件，第三轮开始时的内容可能与第二轮结束时不同。要准确恢复第二轮的结果，请从第二轮回复进入任务 4。
 
-## 三轮验收
+## 验收准备
 
-使用独立的空目录作为工作目录。在已安装依赖且配置好模型的仓库中，进入 `apps/p2` 运行 `npm start`，按启动提示进入 Web 端。使用所有者身份打开本地主会话，确认工作目录指向测试目录。每轮等待 Pi 完成后再发下一条指令。
+1. 从 GitHub 的 `lsx` 分支获取本次代码。首次运行请按 [P2 启动说明](../apps/p2/README.md)安装依赖和准备模型数据。进入 `apps/p2` 运行 `npm start`，打开终端提示的地址，以所有者身份登录并选择可用模型。
+2. 新建一个专用的空文件夹，再新建本地 Web 会话，将工作目录选为该文件夹。每轮都在同一会话发送，等 Pi 完成、回复下方出现改动卡片后再继续。
+3. 在资源管理器中打开测试文件夹，或另开一个 PowerShell 窗口并进入该目录。验收时以磁盘读到的内容为准，聊天回复和历史差异会保留当时的版本。
 
-1. 第一轮让 Pi 创建 `web-a.txt`，内容为 `Version 1`，同时创建 `a.txt`，内容为 `unchanged`。检查卡片是否列出两个新增文件。
-2. 第二轮只把 `web-a.txt` 改为 `Version 2`。展开文件，核对删除行和新增行。
-3. 第三轮只把 `web-a.txt` 改为 `Version 3`。在第二轮回复下选择「恢复文件到此处」→「指定文件」。
-4. 先只勾选 `a.txt` 并预览。应显示绿色「已一致」，确认按钮禁用。改选 `web-a.txt` 后旧计划应消失。重新预览应显示当前为 Version 3，目标为 Version 2。此时磁盘仍是 Version 3。
-5. 点击「确认恢复」。核对结果摘要和实际文件，确认 `web-a.txt` 变为 Version 2，`a.txt` 保持原样。第三轮聊天和历史差异仍保留 Version 3。
-6. 单独验证任务 3 时，再让 Pi 把 `web-a.txt` 改为 Version 4。展开本轮文件，点击「回退此文件」，先取消并检查磁盘仍为 Version 4，再重新预览并确认，应回到 Version 2。
+## 任务 2 · 查看本轮改动
+
+1. 第一轮发送「在当前目录创建三个 UTF-8 文本文件。web-a.txt 写入 Version 1，obsolete.txt 写入 remove me，a.txt 写入 unchanged。不要改其他文件。」预期卡片显示这三个文件均为「新增」。
+2. 第二轮发送「把 web-a.txt 改成 Version 2，删除 obsolete.txt，新增 web-b.txt 并写入 Baseline。保留 a.txt。」预期本轮卡片只列出三个改动，分别是修改 `web-a.txt`、删除 `obsolete.txt`、新增 `web-b.txt`。
+3. 展开 `web-a.txt`，应看到删除 `Version 1`、新增 `Version 2`。展开另外两个文件，核对删除的 `remove me` 和新增的 `Baseline`。保留第二轮回复，任务 4 会用到它的快照。
+
+**通过标准**：本轮文件清单、变更类型、展开后的差异与实际操作一致，未改动的 `a.txt` 不出现在第二轮改动卡片里。
+
+## 任务 3 · 只回退一个文件
+
+1. 第三轮发送「把 web-a.txt 改成 Version 3，把 web-b.txt 改成 Later，保留 a.txt。」确认两个文件都出现在本轮卡片里。
+2. 展开第三轮的 `web-a.txt`，点击「回退此文件」。预览应显示当前为 `Version 3`，目标为 `Version 2`。点击「取消」，读盘确认两个文件仍是 `Version 3` 和 `Later`。
+3. 重新预览并点击「确认恢复」。核对成功提示，再读盘。预期 `web-a.txt` 为 `Version 2`，`web-b.txt` 仍是 `Later`。
+
+**通过标准**：预览和取消均不会写入文件，确认后仅回退选中的文件。
+
+## 任务 4 · 恢复到第二轮回复
+
+1. 第四轮发送「只把 web-a.txt 改成 Version 4。」回到**第二轮回复**下，点击「恢复文件到此处」→「指定文件」。预期有差异的文件排在前面，`a.txt` 显示「已一致」。
+2. 只勾选 `a.txt` 并预览。预期预计恢复 0 个文件，确认按钮置灰。然后取消勾选 `a.txt`，改选 `web-a.txt`。旧预览应消失。
+3. 点击「预览所选文件」。应看到 `web-a.txt` 的当前版本为 `Version 4`，目标为 `Version 2`。确认前读盘仍为 `Version 4`。点击「确认恢复」，预期结果如下。
+
+| 核对项 | 恢复后的预期结果 |
+| --- | --- |
+| `web-a.txt` | `Version 2` |
+| `web-b.txt` | `Later` |
+| `a.txt` | `unchanged` |
+| 第四轮聊天和历史差异 | 仍保留 `Version 4` |
+
+4. 同样在第二轮回复下点击「此后任务修改的文件」。预览应只剩 `web-b.txt` 需要从 `Later` 恢复到 `Baseline`。确认后核对磁盘。
+5. 再发一轮「删除 web-b.txt，新增 extra.txt 并写入 extra。」仍在第二轮回复下点击「全部受管理文件」。预览应列出重建 `web-b.txt` 和删除 `extra.txt`。确认后，`web-b.txt` 应为 `Baseline`，`extra.txt` 应不存在，已有且一致的文件应保留。
+
+**通过标准**：三种恢复范围的预览与结果对应，指定文件时保留未选文件，全部恢复可重建和删除文件。
+
+### 在 PowerShell 核对结果
+
+在测试文件夹执行。上述流程全部完成后，前三个命令应分别输出 `Version 2`、`Baseline` 和 `unchanged`，后两个命令都应返回 `False`。
+
+```powershell
+Get-Content -LiteralPath .\web-a.txt
+Get-Content -LiteralPath .\web-b.txt
+Get-Content -LiteralPath .\a.txt
+Test-Path -LiteralPath .\obsolete.txt
+Test-Path -LiteralPath .\extra.txt
+```
+
+### 终端复测
+
+在另一个空目录中，用本分支的源码版 Pi 重做相同的文件操作。每轮完成后输入 `/turn-changes` 查看列表，选中文件进入差异预览。按 Esc 退出差异预览，选择「回退此文件」验证任务 3。输入 `/restore-files`，选择第二轮对应的目标回复和恢复范围，验证任务 4。终端的指定文件模式一次选择一个文件。以相同的磁盘内容作为通过标准。
 
 ## 范围与保护
 
