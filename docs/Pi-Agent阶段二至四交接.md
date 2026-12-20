@@ -60,9 +60,17 @@ $env:CHROMIUM_BIN='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 node --import ./src/source.ts --test --test-concurrency=1 test/p2/phase2.test.ts test/p2/plan.test.ts test/p2/plan-store.test.ts test/p2/chat-mode-ui.test.ts test/p2/plan-ui.test.ts test/p2/cli-handoff.test.ts test/p2/dev-channel.test.ts test/p2/activity-model.test.ts test/p2/turn-changes.test.ts test/p2/chat-mode-fixture.test.ts
 ```
 
+### 第四阶段补充复验
+
+在提交 `bfac69798` 上使用独立临时目录和假模型。复跑上述 CLI 的 open-p2-web 和 plan-extension 共 8 项，p2 的 cli-handoff、plan-store、plan-ui 连同 3 个临时集成用例共 13 项，全部通过，无跳过。跨端用例内嵌的 CLI 子测试不重复计数。临时脚本未纳入仓库，以上常规命令不包含这 3 个场景。
+
+1. 三个独立 WebSocket 客户端并发确认。同一项目两个同名会话只有一个确认成功，暂停后另一方仍被拒绝，停止后另一方确认成功。另一项目同时确认成功。
+2. 子进程用 CLI 执行标识启动步骤并向 once.txt 追加一次 once。进程存活时网页拒绝标记中断。强制终止子进程后核对文件，网页手动标记中断，步骤失败、计划暂停。显式重试后步骤完成，保留两次尝试，文件仍为 once。重试由假模型执行无写入的第一步，不保证主动重试任意写入命令都幂等。
+3. CLI 通过 /plan 创建候选计划，测试写入绑定记录并调用 bindPlans。网页修改第三步，确认第 2 版并执行。第二步时关闭客户端，用新连接同步，旧版本启动请求被拒绝。三步各执行一次，只有一个恢复点。网页再将 planned-result.txt 改为 v2，按第二步回复恢复到 planned change 加换行。网页快照和 CLI 重新打开的 /plan 详情均显示后续步骤待验证。
+
 ## 4. 操作和边界
 
 - 网页可直接点 Plan。自定义模式在编辑步骤时勾选需要确认的步骤。跳过的问题显示为待确认，执行前复核技能名称。文件恢复使用原执行端的恢复点，恢复后检查后续步骤的待验证提示。
 - 讨论页由所有者控制项目只读授权。文件引用排除 .pi、.git、环境文件和硬链接。移除记忆会一并移除之后可能引用该内容的记忆。需求历史可对比并恢复为新草稿。
 - CLI 绑定网页时迁移本会话的计划归属。网页执行由工作进程任务推进，切换页签继续执行。停止等待当前步骤结束。计划编辑校验版本，启动步骤校验进度。进程异常退出后先核对磁盘，再手动标记中断。
-- 仅支持本机共享项目目录。文件系统权限独立于会话权限，有直接磁盘访问权的用户仍能读取项目数据。未实测两台设备、真实模型、进程崩溃重连以及完整的 CLI 与网页交替恢复流程。
+- 仅支持本机共享项目目录。文件系统权限独立于会话权限，有直接磁盘访问权的用户仍能读取项目数据。上述复验使用本机独立连接和测试执行进程。未使用两台物理设备或真实模型，未模拟整台服务器崩溃或网络丢包。/web 命令和跨端恢复分开验证。
