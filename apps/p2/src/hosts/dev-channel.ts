@@ -1,10 +1,22 @@
-// A filesystem-protected command channel, deliberately separate from the public HTTP server/proxy.
-import { chmod, lstat, mkdir, realpath, rm } from "node:fs/promises";
+// A local command channel, deliberately separate from the public HTTP server/proxy.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, request } from "node:http";
 import { join } from "node:path";
 import { type DevCommand, type DevResult, parseDevCommand } from "../runtime/dev-protocol.ts";
 import { sendJson } from "../runtime/http.ts";
 import { takeProcessLock } from "../runtime/process-lock.ts";
+
+const WINDOWS_DESCRIPTOR = "dev-pipe";
+const TOKEN_HEADER = "x-p2-dev-token";
+
+function windowsEndpoint(descriptor: string) {
+	if (!/^[a-f0-9]{128}$/.test(descriptor)) throw new Error("Invalid dev pipe descriptor");
+	return {
+		path: `\\\\.\\pipe\\p2-dev-${descriptor.slice(0, 64)}`,
+		token: descriptor.slice(64),
+	};
+}
 
 export async function readDevCommand(request: IncomingMessage): Promise<DevCommand> {
 	let body = "";
@@ -25,10 +37,25 @@ export async function serveDevChannel(dataDir: string, execute: (command: DevCom
 	await mkdir(dataDir, { recursive: true, mode: 0o700 });
 	const directory = await realpath(dataDir);
 	const unlock = await takeProcessLock(`p2:dev-control:${directory}`);
-	const path = join(directory, "dev.sock");
+	const descriptor = process.platform === "win32" ? randomBytes(64).toString("hex") : undefined;
+	const pipe = descriptor ? windowsEndpoint(descriptor) : undefined;
+	const path = pipe?.path ?? join(directory, "dev.sock");
+	const publishedPath = pipe ? join(directory, WINDOWS_DESCRIPTOR) : path;
 	let ownsPath = false;
 	const server = createServer((request, response) => {
 		void (async () => {
+			if (pipe) {
+				// A named pipe is discoverable. Reading the data directory's descriptor proves access to this run.
+				const token = request.headers[TOKEN_HEADER];
+				if (
+					typeof token !== "string" ||
+					!/^[a-f0-9]{64}$/.test(token) ||
+					!timingSafeEqual(Buffer.from(token, "hex"), Buffer.from(pipe.token, "hex"))
+				) {
+					sendJson(response, 403, { ok: false, message: "Dev channel authentication failed" });
+					return;
+				}
+			}
 			try {
 				if (request.method !== "POST" || request.url !== "/") throw new Error("POST / required");
 				const result = await execute(await readDevCommand(request));
@@ -40,41 +67,64 @@ export async function serveDevChannel(dataDir: string, execute: (command: DevCom
 	});
 	server.requestTimeout = 120_000;
 	try {
-		const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-			if (error.code !== "ENOENT") throw error;
-			return undefined;
-		});
-		if (existing && !existing.isSocket()) throw new Error("Dev control path is not a Unix socket");
-		await rm(path, { force: true });
+		if (!pipe) {
+			const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "ENOENT") throw error;
+				return undefined;
+			});
+			if (existing && !existing.isSocket()) throw new Error("Dev control path is not a Unix socket");
+			await rm(path, { force: true });
+		}
 		await new Promise<void>((resolve, reject) => {
 			server.once("error", reject);
 			server.listen(path, resolve);
 		});
-		ownsPath = true;
-		await chmod(path, 0o600);
+		if (descriptor) {
+			const temporary = `${publishedPath}.${randomBytes(12).toString("hex")}`;
+			try {
+				await writeFile(temporary, descriptor, { flag: "wx", mode: 0o600 });
+				await rename(temporary, publishedPath);
+				ownsPath = true;
+			} finally {
+				await rm(temporary, { force: true });
+			}
+		} else {
+			ownsPath = true;
+			await chmod(path, 0o600);
+		}
 	} catch (error) {
 		server.close();
-		if (ownsPath) await rm(path, { force: true });
-		await unlock();
+		try {
+			if (ownsPath) await rm(publishedPath, { force: true });
+		} finally {
+			await unlock();
+		}
 		throw error;
 	}
 	return async () => {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
-		await rm(path, { force: true });
-		await unlock();
+		try {
+			await rm(publishedPath, { force: true });
+		} finally {
+			await unlock();
+		}
 	};
 }
 
-export function sendDevCommand(dataDir: string, command: DevCommand, signal?: AbortSignal): Promise<DevResult> {
+export async function sendDevCommand(dataDir: string, command: DevCommand, signal?: AbortSignal): Promise<DevResult> {
+	const pipe =
+		process.platform === "win32"
+			? windowsEndpoint(await readFile(join(dataDir, WINDOWS_DESCRIPTOR), "utf8"))
+			: undefined;
 	return new Promise((resolve, reject) => {
 		const req = request(
 			{
-				socketPath: join(dataDir, "dev.sock"),
+				socketPath: pipe?.path ?? join(dataDir, "dev.sock"),
 				signal,
 				path: "/",
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
+				headers: { "Content-Type": "application/json", ...(pipe ? { [TOKEN_HEADER]: pipe.token } : {}) },
 			},
 			(response) => {
 				let body = "";

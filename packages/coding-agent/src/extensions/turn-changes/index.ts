@@ -115,6 +115,7 @@ export default function turnChanges(pi: ExtensionAPI) {
 			);
 		} catch (error) {
 			reason = String(error);
+			if (ctx.mode === "tui") ctx.ui.notify(`本轮未建立恢复点 · ${reason}`, "warning");
 		}
 	});
 	pi.on("tool_call", async (event) => {
@@ -140,14 +141,75 @@ export default function turnChanges(pi: ExtensionAPI) {
 				: answer.type === "message" && answer.message.role === "assistant" && answer.message.stopReason === "error"
 					? "failed"
 					: "completed";
-			await history(ctx).finish(pending, answer.id, outcome);
+			const review = await history(ctx).finish(pending, answer.id, outcome);
+			if (ctx.mode === "tui") {
+				const hint = review.files.length
+					? `本次改动 ${review.files.length} 个文件 · /turn-changes 查看差异或回退`
+					: "";
+				const skipped = review.skipped.length;
+				if (skipped) {
+					const warning = `有 ${skipped} 个文件未存档（单文件上限 10 MiB，仅支持普通文本文件）`;
+					ctx.ui.notify(hint ? `${hint} · ${warning}` : warning, "warning");
+				} else if (hint) {
+					ctx.ui.notify(hint, "info");
+				}
+			}
 		} catch (error) {
 			reason = String(error);
-			ctx.ui.notify(`改动审阅失败 ${reason}`, "warning");
+			ctx.ui.notify(`本轮未建立恢复点 · ${reason}`, "warning");
 		} finally {
 			active = false;
 			pending = undefined;
 		}
+	});
+	pi.registerCommand("prune-checkpoints", {
+		description: "清除所选回复之前的恢复点",
+		handler: async (_, ctx) => {
+			if (active || !ctx.isIdle() || !ctx.hasUI || !ctx.isProjectTrusted())
+				return ctx.ui.notify("请在已信任项目的空闲交互界面使用。", "warning");
+			try {
+				const current = branch(ctx);
+				const leaf = ctx.sessionManager.getLeafId();
+				const labels = ctx.sessionManager.getBranch().flatMap((entry) => {
+					if (entry.type !== "message" || entry.message.role !== "assistant") return [];
+					const summary = entry.message.content
+						.flatMap((part) => (part.type === "text" ? [part.text] : []))
+						.join(" ")
+						.replace(/\s+/g, " ")
+						.slice(0, 80);
+					return [
+						stripVTControlCharacters(`${new Date(entry.timestamp).toLocaleString()} · ${entry.id} · ${summary}`),
+					];
+				});
+				if (labels.length < 2) return ctx.ui.notify("当前分支没有可清除的更早恢复点。", "info");
+				const choice = await ctx.ui.select("选择要保留的回复 · 仅清除该回复之前的恢复点", labels);
+				if (!choice) return;
+				const currentIds = new Set(ctx.sessionManager.getBranch().map((entry) => entry.id));
+				const shared = new Set<string>();
+				for (const entry of ctx.sessionManager.getEntries().reverse()) {
+					if ((!currentIds.has(entry.id) || shared.has(entry.id)) && entry.parentId) shared.add(entry.parentId);
+				}
+				const cutoff = labels.indexOf(choice);
+				if (cutoff < 0) return;
+				const earlier = current.entries.slice(0, cutoff).filter((entry) => !shared.has(entry));
+				const store = history(ctx);
+				const candidates = await store.pruneCandidates(current.cwd, earlier);
+				if (!candidates.length) return ctx.ui.notify("没有可清除的更早恢复点。", "info");
+				if (
+					!(await ctx.ui.confirm(
+						`永久清除 ${candidates.length} 个恢复点？`,
+						"所选回复及之后的恢复点、聊天记录和当前文件将保留。",
+					))
+				)
+					return;
+				if (active || !ctx.isIdle() || !ctx.isProjectTrusted() || ctx.sessionManager.getLeafId() !== leaf)
+					throw new Error("会话已变化，请重新选择回复");
+				const result = await store.prune(current.cwd, earlier, candidates);
+				ctx.ui.notify(`已清除 ${result.count} 个恢复点 · 释放 ${result.bytes.toLocaleString()} 字节`, "info");
+			} catch (error) {
+				ctx.ui.notify(String(error), "error");
+			}
+		},
 	});
 	pi.registerCommand("restore-files", {
 		description: "恢复到当前分支某次回复后的文件状态",

@@ -67,6 +67,10 @@ export async function localOwnerSignIn(url: URL, dataDir: string): Promise<Local
 				.join("; ")
 		: "";
 	if (!cookie) throw new Error(`Local sign-in at ${url.origin} failed (${claimed.status})`);
+	// A listener without the owner key must not be mistaken for p2 before the CLI sends its transcript.
+	const signed = new RegExp(`^p2_owner_${port}=(local\\.[a-f0-9]{32}\\.\\d+)\\.([a-f0-9]{64})$`).exec(cookie);
+	if (!signed || createHmac("sha256", key).update(`${port}:${signed[1]}`).digest("hex") !== signed[2])
+		throw new Error("The p2 server did not return a signed local owner session");
 	return { kind: "signed-in", cookie };
 }
 

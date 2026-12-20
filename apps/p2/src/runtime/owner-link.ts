@@ -9,8 +9,13 @@ import { localOwnerSignIn } from "./local-owner.ts";
 export async function mintOwnerLink(server: URL, dataDir: string, base: URL): Promise<URL> {
 	const signIn = await localOwnerSignIn(server, dataDir);
 	if (signIn.kind === "unavailable") throw new Error(signIn.message);
+	return requestOwnerLink(server, signIn.cookie, base);
+}
+
+/** Requests a one-use browser sign-in link using an authenticated local owner cookie. */
+export async function requestOwnerLink(server: URL, cookie: string, base: URL): Promise<URL> {
 	const response = await fetch(new URL("/owner-token", server), {
-		headers: { Cookie: signIn.cookie },
+		headers: { Cookie: cookie },
 		redirect: "error",
 		signal: AbortSignal.timeout(10_000),
 	});

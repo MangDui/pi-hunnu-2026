@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { LiveState } from "@earendil-works/pi-durable";
@@ -79,17 +79,27 @@ test("select only web-a.txt and verify the Version 3 to Version 2 restore", { sk
 		const cwd = join(fixture.workspace, "versions");
 		await mkdir(cwd);
 		await writeFile(join(cwd, "a.txt"), "unchanged");
+		const oversized = join(cwd, "oversized.txt");
+		await writeFile(oversized, "");
+		await truncate(oversized, 10 * 1024 * 1024 + 1);
 		const { id: session } = await (await holdIn(owner, Sessions, {}, "owner")).create({ cwd }, BACKGROUND_CONTEXT);
 		const params = { session, conversation: 1 };
 		const chat = await holdIn(owner, Chat, params, "participant");
 		const review = await holdIn(owner, TurnChanges, params, "owner");
+		const replies: number[] = [];
 		let last: string | undefined;
-		for (const n of [1, 2, 3]) {
-			await chat.send(
-				{ text: `write {"path":"web-a.txt","content":"Version ${n}"}`, requestId: `version-${n}` },
-				BACKGROUND_CONTEXT,
-			);
+		const prompts = [
+			'write {"path":"web-a.txt","content":"Version 1"}',
+			'write {"path":"web-a.txt","content":"Version 2"}',
+			"Just a chat reply",
+			'write {"path":"web-a.txt","content":"Version 2"}',
+			'write {"path":"web-a.txt","content":"Version 3"}',
+		];
+		for (const [index, text] of prompts.entries()) {
+			await chat.send({ text, requestId: `version-${index}` }, BACKGROUND_CONTEXT);
 			last = await until(review.last, (v) => !!v && v !== last, 30000);
+			assert.ok(last);
+			replies.push(Number(last.split(":")[1]));
 			await until(chat.view, (v) => !!v && !(v.docs["pi.live"] as LiveState | undefined)?.run, 10000);
 		}
 		browser = await Browser.start();
@@ -97,39 +107,74 @@ test("select only web-a.txt and verify the Version 3 to Version 2 restore", { sk
 		await tab.metrics(1280, 1000);
 		await tab.signIn(fixture.owner);
 		await tab.open(`http://127.0.0.1:${fixture.server.port}/s/${session}`);
-		await tab.wait("document.querySelectorAll('.turn-review').length===3");
-		await tab.evaluate("document.querySelectorAll('.turn-review')[1].id='second'");
+		const second = `.assistant[data-entry="${replies[1]}"] .turn-review`;
 		const click = async (selector: string) => {
-			const target = `#second ${selector}`;
+			const target = `${second} ${selector}`;
 			await tab.wait(`document.querySelector('${target}')`);
 			await tab.evaluate(`document.querySelector('${target}').scrollIntoView({block:'center'})`);
 			await tab.click(target);
 		};
 		await click("[data-testid=restore-history]");
 		await click("[data-testid=choose-files]");
-		await tab.wait("document.querySelector('#second .tr-options label')?.textContent.includes('web-a.txt')");
+		await tab.wait(`document.querySelector('${second} .tr-options label')?.textContent.includes('web-a.txt')`);
 		await click("[data-status=same] input");
 		await click("[data-testid=preview-selected]");
-		await tab.wait("document.querySelector('#second [data-testid=apply-restore]')?.disabled");
-		await tab.wait("document.querySelector('#second .tr-same')?.textContent.includes('a.txt')");
+		await tab.wait(`document.querySelector('${second} [data-testid=apply-restore]')?.disabled`);
+		await tab.wait(`document.querySelector('${second} .tr-same')?.textContent.includes('a.txt')`);
 		await click("[data-status=same] input");
-		assert.equal(await tab.evaluate("!!document.querySelector('#second .tr-plan')"), false);
+		assert.equal(await tab.evaluate(`!!document.querySelector('${second} .tr-plan')`), false);
 		await click("[data-status=different] input");
 		await click("[data-testid=preview-selected]");
-		await tab.wait("document.querySelector('#second .tr-compare')?.textContent.includes('Version 3')");
-		await tab.wait("document.querySelector('#second .tr-compare')?.textContent.includes('Version 2')");
+		await tab.wait(`document.querySelector('${second} .tr-compare')?.textContent.includes('Version 3')`);
+		await tab.wait(`document.querySelector('${second} .tr-compare')?.textContent.includes('Version 2')`);
 		assert.equal(await readFile(join(cwd, "web-a.txt"), "utf8"), "Version 3");
 		await click("[data-testid=apply-restore]");
-		await tab.wait("document.querySelector('#second .tr-receipt')?.textContent.includes('Version 2')");
+		await tab.wait(`document.querySelector('${second} .tr-receipt')?.textContent.includes('Version 2')`);
 		assert.equal(await readFile(join(cwd, "web-a.txt"), "utf8"), "Version 2");
 		assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "unchanged");
+		for (const index of [2, 3]) {
+			const answer = `.assistant[data-entry="${replies[index]}"]`;
+			await tab.wait(`document.querySelector('${answer}')`);
+			assert.equal(await tab.evaluate(`!!document.querySelector('${answer} .turn-review')`), false);
+		}
+		assert.equal(
+			await tab.evaluate("document.querySelector('.messages')?.textContent.includes('个文件未存档')"),
+			false,
+		);
+		const sheet = "[data-testid=prune-checkpoints]";
+		await click("[data-testid=open-prune]");
+		await tab.wait(`document.querySelector('${sheet}')?.textContent.includes('永久清除这条回复之前的 1 个恢复点')`);
+		await tab.evaluate("history.back()");
+		await tab.wait(`!document.querySelector('${sheet}')`);
+		assert.equal((await review.list({ entry: replies[0] }, BACKGROUND_CONTEXT)).available, true);
+		await click("[data-testid=open-prune]");
+		await tab.click(`${sheet} [data-testid=confirm-prune]`);
+		await tab.wait(`document.querySelector('${sheet} output')?.textContent.includes('已清除 1 个恢复点')`);
+		assert.equal((await review.list({ entry: replies[0] }, BACKGROUND_CONTEXT)).available, false);
+		for (const entry of replies.slice(1)) {
+			assert.equal((await review.list({ entry }, BACKGROUND_CONTEXT)).available, true);
+		}
+		assert.equal(await readFile(join(cwd, "web-a.txt"), "utf8"), "Version 2");
+
+		const largeText = Buffer.alloc(10 * 1024 * 1024, "a");
+		await tab.evaluate("history.back()");
+		await tab.wait(`!document.querySelector('${sheet}')`);
+		for (let index = 0; index < 13; index++) {
+			await writeFile(join(cwd, `large-${index}.txt`), largeText);
+		}
+		await chat.send({ text: "Snapshot limit", requestId: "snapshot-limit" }, BACKGROUND_CONTEXT);
+		await until(review.failure, (failure) => !!failure?.message.includes("128 MiB"));
+		await tab.evaluate("document.querySelector('.to-bottom')?.click()");
+		await tab.wait(
+			"document.querySelector('.assistant .tr-status')?.textContent.includes('本轮未建立恢复点') && document.querySelector('.assistant .tr-status output')?.textContent.includes('128 MiB')",
+		);
 	} finally {
 		await browser?.close();
 		await fixture.close();
 	}
 });
 
-test("expand a diff below the answer and reopen after refresh", { skip: !browserTests }, async () => {
+test("review and roll back a long diff in the side panel and phone sheet", { skip: !browserTests }, async () => {
 	const fixture = await startFixture({ web: true });
 	let browser: Browser | undefined;
 	try {
@@ -147,11 +192,13 @@ test("expand a diff below the answer and reopen after refresh", { skip: !browser
 		const url = `http://127.0.0.1:${fixture.server.port}/s/${session}`;
 		await browser.open(url);
 		await browser.wait("document.querySelector('.session-stats')");
+		const contents = ["hello", ...Array.from({ length: 79 }, (_, i) => `Line ${i + 2}`), ""].join("\n");
 		await chat.send(
-			{ text: 'write {"path":"../demo.txt","content":"hello"}', requestId: "edit" },
+			{ text: `write ${JSON.stringify({ path: "../demo.txt", content: contents })}`, requestId: "edit" },
 			BACKGROUND_CONTEXT,
 		);
-		const row = "[data-testid=turn-changes] summary";
+		const row = "[data-testid=open-file-change]";
+		const panel = "[data-testid=file-change-panel]";
 		const tab = browser;
 		const click = async (selector: string) => {
 			await tab.wait(`document.querySelector('${selector}')`);
@@ -160,21 +207,30 @@ test("expand a diff below the answer and reopen after refresh", { skip: !browser
 		};
 		await browser.wait(`document.querySelector('${row}')?.textContent.includes('[外部]')`);
 		await browser.wait(`document.querySelector('${row}')?.textContent.includes('demo.txt')`);
-		await browser.wait("document.querySelector('.tr-header .tr-stats')?.textContent === '+1−0'");
+		await browser.wait("document.querySelector('.tr-header .tr-stats')?.textContent === '+80−0'");
 		await click(".tr-header");
-		await browser.wait("document.querySelector('.tr-file')?.getClientRects().length === 0");
+		await browser.wait(`document.querySelector('${row}')?.getClientRects().length === 0`);
 		await click(".tr-header");
 		await browser.click(row);
-		await browser.wait("document.querySelector('[data-testid=turn-changes] pre')?.textContent.includes('+hello')");
+		await browser.wait(`document.querySelector('#side-dock ${panel} pre')?.textContent.includes('Line 80')`);
+		assert.equal(
+			await browser.evaluate(`(() => {
+			const body = document.querySelector('${panel} .side-panel-body');
+			return body.scrollHeight > body.clientHeight;
+		})()`),
+			true,
+		);
+		assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=turn-changes] pre')"), false);
 		await browser.click("[data-testid=rollback-file]");
-		await browser.wait("document.querySelector('[data-testid=apply-restore]')");
-		await browser.click("[data-testid=cancel-restore]");
-		assert.equal(await readFile(join(fixture.workspace, "demo.txt"), "utf8"), "hello");
+		await browser.wait(`document.querySelector('${panel} .danger')?.textContent.includes('确认回退')`);
+		await browser.click(`${panel} .inline-form button:first-child`);
+		assert.equal(await readFile(join(fixture.workspace, "demo.txt"), "utf8"), contents);
 		await browser.click("[data-testid=rollback-file]");
-		await browser.wait("document.querySelector('[data-testid=apply-restore]')");
-		await click("[data-testid=apply-restore]");
-		await browser.wait("document.querySelector('[data-testid=turn-changes]')?.textContent.includes('已恢复 1')");
+		await click(`${panel} .danger`);
+		await browser.wait(`document.querySelector('${panel} output')?.textContent.includes('已恢复 1')`);
 		await assert.rejects(readFile(join(fixture.workspace, "demo.txt")), { code: "ENOENT" });
+		await browser.evaluate("history.back()");
+		await browser.wait(`!document.querySelector('${panel}')`);
 		await click("[data-testid=restore-history]");
 		await click("[data-testid=restore-all]");
 		await browser.wait("document.querySelector('[data-testid=restore-plan]')?.textContent.includes('无需恢复')");
@@ -190,11 +246,22 @@ test("expand a diff below the answer and reopen after refresh", { skip: !browser
 		await browser.wait(
 			"document.querySelector('[data-testid=turn-changes] output')?.textContent.includes('已恢复 1')",
 		);
-		assert.equal(await readFile(join(fixture.workspace, "demo.txt"), "utf8"), "hello");
+		assert.equal(await readFile(join(fixture.workspace, "demo.txt"), "utf8"), contents);
 		await browser.metrics(390, 844);
 		await browser.open(url);
 		await browser.wait(`document.querySelector('${row}')?.textContent.includes('demo.txt')`);
+		await click(row);
+		await browser.wait(`document.querySelector('.sheet-layer ${panel} pre')?.textContent.includes('hello')`);
+		await browser.evaluate("history.back()");
+		await browser.wait(`!document.querySelector('${panel}')`);
 		await browser.wait("document.querySelector('[data-testid=turn-changes]')?.textContent.includes('最近恢复')");
+		await click("[data-testid=open-prune]");
+		await browser.wait(
+			"document.querySelector('[data-testid=prune-checkpoints]')?.textContent.includes('没有可清除的更早恢复点')",
+		);
+		assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=confirm-prune]')"), false);
+		await browser.evaluate("history.back()");
+		await browser.wait("!document.querySelector('[data-testid=prune-checkpoints]')");
 		assert.equal(
 			await browser.evaluate(
 				"document.querySelector('.turn-review').scrollWidth <= document.querySelector('.turn-review').clientWidth",

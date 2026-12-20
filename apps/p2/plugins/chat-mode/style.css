@@ -9,3 +9,136 @@
 	font-family: var(--mono);
 	font-size: var(--fs-xs);
 }
+.team-chat :is(.side-panel-body, .sheet-body) {
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	padding: 0;
+}
+
+.team-chat-layout {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-height: 0;
+}
+
+.team-chat-messages {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	padding: var(--s3) var(--x);
+}
+
+.team-chat-message {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--s2);
+	margin: 0 0 var(--s3);
+}
+
+.team-chat-message[data-own="true"] {
+	flex-direction: row-reverse;
+}
+
+.team-chat-avatar {
+	display: grid;
+	place-items: center;
+	flex: 0 0 var(--control-sm);
+	height: var(--control-sm);
+	border-radius: var(--radius);
+	background: var(--hover);
+	font-size: var(--fs-sm);
+	font-weight: var(--fw-strong);
+}
+
+.team-chat-card {
+	min-width: 0;
+	max-width: 80%;
+}
+
+.team-chat-card header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: var(--s1) var(--s2);
+	margin-bottom: var(--s1);
+	color: var(--muted);
+	font-size: var(--fs-xs);
+}
+
+.team-chat-message[data-own="true"] header {
+	justify-content: end;
+}
+
+.team-chat-card p {
+	margin: 0;
+	padding: var(--s2) var(--s3);
+	border-radius: var(--s2);
+	background: var(--hover);
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+	user-select: text;
+}
+
+.team-chat-reply,
+.team-chat-quote {
+	min-height: var(--row);
+	color: var(--muted);
+}
+
+.team-chat-quote {
+	display: block;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.team-chat-message[data-own="true"] .team-chat-card p {
+	background: var(--user);
+}
+
+.team-chat-compose {
+	display: grid;
+	gap: var(--s2);
+	border-top: 1px solid var(--line);
+	padding: var(--s3) var(--x);
+}
+
+.team-chat-compose p {
+	margin: 0;
+}
+
+.team-chat-controls {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--s1);
+}
+
+.team-chat-controls button {
+	min-height: var(--row);
+}
+
+.team-chat-select {
+	display: grid;
+	place-items: center;
+	flex: 0 0 var(--row);
+	height: var(--row);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+}
+
+.team-chat-select[aria-pressed="true"] {
+	background: var(--hover);
+}
+
+.team-chat-select svg {
+	width: var(--s3);
+}
+
+.team-chat-more {
+	display: block;
+	min-height: var(--row);
+	margin-inline: auto;
+}

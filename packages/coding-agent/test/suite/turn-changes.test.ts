@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -93,9 +93,15 @@ it("records a continued task once under its final assistant entry", async () => 
 		],
 	});
 	try {
+		const notify = vi.fn();
+		harness.session.extensionRunner.setUIContext(createTestUiContext({ notify }), "tui");
 		writeFileSync(join(harness.tempDir, "a.txt"), "start");
 		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("last")]);
 		await harness.session.prompt("edit");
+		expect(notify).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining("本次改动 1 个文件 · /turn-changes"),
+			"info",
+		);
 		const history = new TurnHistory(dir, `cli:${sessionManager.getSessionId()}`);
 		const answers = sessionManager.getBranch().filter((e) => e.type === "message" && e.message.role === "assistant");
 		expect(answers).toHaveLength(2);
@@ -223,11 +229,13 @@ it("shows the review directory in the TUI when an untracked outside file changed
 	});
 	try {
 		const select = vi.fn(async () => undefined);
-		harness.session.extensionRunner.setUIContext(createTestUiContext({ select }), "tui");
+		const notify = vi.fn();
+		harness.session.extensionRunner.setUIContext(createTestUiContext({ select, notify }), "tui");
 		await harness.session.prompt("/turn-changes");
 		expect(select).toHaveBeenCalledWith(expect.stringContaining("没有改动记录"), ["关闭"], undefined);
 		harness.setResponses([fauxAssistantMessage("done")]);
 		await harness.session.prompt("edit");
+		expect(notify).not.toHaveBeenCalled();
 		await harness.session.prompt("/turn-changes");
 		expect(select).toHaveBeenLastCalledWith(
 			expect.stringContaining(`审阅范围内没有文件改动。\n当前工作目录：${harness.tempDir}`),
@@ -272,6 +280,61 @@ it("compares net text changes, keeps immutable diffs and isolates sessions", asy
 		await expect(history.diff("1", "../edit")).rejects.toThrow();
 		expect((await history.finish(await history.start(dir), "2", "completed")).files).toEqual([]);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("clears only the confirmed older recovery points and frees unreferenced contents", async () => {
+	const dir = temp();
+	vi.stubEnv(ENV_AGENT_DIR, dir);
+	const sessionManager = SessionManager.create(dir, dir);
+	const versions = ["first version\n", "second version\n"];
+	const harness = await createHarness({
+		sessionManager,
+		extensionFactories: [
+			turnChanges,
+			(pi) => {
+				pi.on("turn_end", () => {
+					writeFileSync(join(harness.tempDir, "a.txt"), versions.shift() ?? "");
+				});
+			},
+		],
+	});
+	try {
+		const file = join(harness.tempDir, "a.txt");
+		writeFileSync(file, "original version");
+		const store = new TurnHistory(dir, `cli:${sessionManager.getSessionId()}`);
+		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		await harness.session.prompt("first edit");
+		const first = sessionManager.getLeafId()!;
+		const original = Object.values((await store.load(first))!.before.files)[0];
+		const otherSession = new TurnHistory(dir, "other session");
+		const otherRun = await otherSession.start(harness.tempDir);
+		writeFileSync(join(harness.tempDir, "other.txt"), "another session's content");
+		await otherSession.finish(otherRun, "other", "completed");
+		rmSync(join(harness.tempDir, "other.txt"));
+		await harness.session.prompt("second edit");
+		const second = sessionManager.getLeafId()!;
+		const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		const notify = vi.fn();
+		harness.session.extensionRunner.setUIContext(
+			createTestUiContext({ select: async (_, labels) => labels.at(-1), confirm, notify }),
+			"tui",
+		);
+		await harness.session.prompt("/prune-checkpoints");
+		expect(await store.load(first)).toBeDefined();
+		await harness.session.prompt("/prune-checkpoints");
+		expect(confirm).toHaveBeenCalledTimes(2);
+		expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/已清除 1 个恢复点 · 释放 [\d,]+ 字节/), "info");
+		expect(await store.load(first)).toBeUndefined();
+		await expect(store.blob(original)).rejects.toMatchObject({ code: "ENOENT" });
+		const kept = (await store.load(second))!;
+		expect(await store.diff(second, kept.files[0].fileId)).toContain("-first version\n+second version");
+		const other = (await otherSession.load("other"))!;
+		expect(await otherSession.diff("other", other.files[0].fileId)).toContain("+another session's content");
+		expect(readFileSync(file, "utf8")).toBe("second version\n");
+	} finally {
+		harness.cleanup();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

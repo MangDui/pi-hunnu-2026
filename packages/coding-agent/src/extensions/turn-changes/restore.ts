@@ -252,6 +252,7 @@ export class RestoreService {
 				branch.entries,
 				source.taskId,
 				source.checkpointId,
+				records.map((record) => record.taskId),
 				latest,
 				head?.result.operationId,
 				steps,
@@ -366,6 +367,7 @@ export class RestoreService {
 		if (!/^[a-zA-Z0-9_-]{1,100}$/.test(operationId)) throw new Error("无效操作编号");
 		const root = await realpath(branch.cwd);
 		const release = await workspaceLock(root);
+		let releaseContents: (() => Promise<void>) | undefined;
 		try {
 			await this.recover(root);
 			const paths = this.paths(root);
@@ -381,6 +383,7 @@ export class RestoreService {
 			this.plans.delete(planId);
 			const { revision, overrides, target } = await this.build(branch, root, plan.request);
 			if (revision !== plan.revision) throw new Error("文件或分支已变化，请重新预览");
+			releaseContents = await this.store.lockContents();
 			const result: RestoreResult = {
 				operationId,
 				entry: plan.request.entry,
@@ -432,7 +435,11 @@ export class RestoreService {
 			await rm(paths.progress, { force: true });
 			return result;
 		} finally {
-			await release();
+			try {
+				await releaseContents?.();
+			} finally {
+				await release();
+			}
 		}
 	}
 }

@@ -1,110 +1,141 @@
-// Chat mode in a real browser: the composer chip, chat messages in the transcript, and a mention (fake provider).
-
+// Team discussion, selected model context and staged task drafts in a real browser with the fake provider.
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
-import { BACKGROUND_CONTEXT } from "@p2/app/v1";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT, whenLive } from "@p2/app/v1";
+import { ChatMode } from "../../plugins/chat-mode/contract.ts";
+import { Discussion } from "../../plugins/chat-mode/discussion-contract.ts";
 import { Sessions } from "../../plugins/sessions/contract.ts";
-import { Browser, browserTests } from "./browser.ts";
-import { type Fixture, holdIn, startFixture } from "./helpers.ts";
+import { Browser, browserTests, composerText, setComposer } from "./browser.ts";
+import { expectChord, holdIn, startFixture, until } from "./helpers.ts";
 
-const input = (selector: string, value: string) =>
-	`(()=>{const e=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}));})()`;
+const panel = "[data-testid=team-chat]";
+const rows = `${panel} .team-chat-message`;
+const rightInput = (value: string) =>
+	`(()=>{const input=document.querySelector('${panel} textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,${JSON.stringify(value)});input.dispatchEvent(new Event('input',{bubbles:true}));})()`;
 
-describe("chat mode in the browser", { skip: !browserTests }, () => {
-	let fixture: Fixture;
-	let browser: Browser;
-	let id: string;
-	before(async () => {
-		fixture = await startFixture({ web: true });
-		id = (
-			await (
-				await holdIn(fixture.browser(), Sessions, {}, "owner")
-			).create({ cwd: fixture.workspace, title: "Chat" }, BACKGROUND_CONTEXT)
-		).id;
-		browser = await Browser.start();
-		await browser.signIn(fixture.owner);
+test("shares only chosen team messages, and stages a task without sending it", { skip: !browserTests }, async (t) => {
+	const scratch = await mkdtemp(join(tmpdir(), "p2-team-chat-"));
+	t.after(() => rm(scratch, { recursive: true, force: true }));
+	const log = join(scratch, "requests.jsonl");
+	const fixture = await startFixture({ web: true, workerEnv: { P2_FAKE_REQUESTS: log } });
+	t.after(() => fixture.close());
+	const owner = fixture.browser();
+	const sessions = await holdIn(owner, Sessions, {}, "owner");
+	const one = await sessions.create({ cwd: fixture.workspace, title: "Team A" }, BACKGROUND_CONTEXT);
+	const two = await sessions.create({ cwd: fixture.workspace, title: "Team B" }, BACKGROUND_CONTEXT);
+	const here = { session: one.id, conversation: 1 };
+	const there = { session: two.id, conversation: 1 };
+	const otherMode = await holdIn(owner, ChatMode, there, "owner");
+	const other = await holdIn(owner, Discussion, there, "participant");
+	await otherMode.set({ enabled: true }, BACKGROUND_CONTEXT);
+	await other.post({ requestId: "other", text: "Other team only" }, BACKGROUND_CONTEXT);
+	await other.post({ requestId: "other-2", text: "Second message" }, BACKGROUND_CONTEXT);
+	await other.post({ requestId: "other-3", text: "Third message" }, BACKGROUND_CONTEXT);
+	const foreign = (await until(other.latest, (state) => state?.messages.length === 3))?.messages[2];
+	assert.ok(foreign);
+
+	const alice = fixture.as({
+		kind: "guest",
+		id: "alice",
+		name: "Alice",
+		sessions: { [one.id]: "full" },
+		home: one.id,
+		revision: 1,
 	});
-	after(async () => {
-		await browser?.close();
-		await fixture?.close();
+	const guest = await holdIn(alice, Discussion, here, "participant");
+	const viewOnly = fixture.as({
+		kind: "guest",
+		id: "viewer",
+		name: "Viewer",
+		sessions: { [one.id]: "view" },
+		home: one.id,
+		revision: 1,
 	});
+	const reader = await holdIn(viewOnly, Discussion, here, "reader");
+	const browser = await Browser.start();
+	t.after(() => browser.close());
+	await browser.metrics(1440, 960);
+	await browser.signIn(fixture.owner);
+	const origin = `http://127.0.0.1:${fixture.server.port}`;
+	await browser.open(`${origin}/s/${one.id}`);
+	await browser.click(".composer button.chat-mode");
+	await browser.wait(`document.querySelector('${panel} textarea')`);
+	await browser.evaluate(rightInput("Steps to reproduce"));
+	await browser.click(`${panel} button[type=submit]`);
+	await browser.wait(`document.querySelector('${rows}[data-own=true]')?.textContent.includes('Steps to reproduce')`);
+	await guest.post({ requestId: "alice-1", text: "Private side note" }, BACKGROUND_CONTEXT);
+	await guest.post({ requestId: "alice-2", text: "Guest reproduction detail" }, BACKGROUND_CONTEXT);
+	await browser.wait(
+		`[...document.querySelectorAll('${rows}')].some(e=>e.textContent.includes('Alice') && e.textContent.includes('Private side note') && !e.dataset.own)`,
+	);
+	const seen = await until(reader.latest, (state) => state?.messages.length === 3);
+	const detail = seen?.messages.find((message) => message.text === "Guest reproduction detail");
+	assert.ok(detail);
+	assert.equal(existsSync(log), false, "ordinary discussion does not call the model");
+	const otherTeam = alice.hold(Discussion, there, BACKGROUND_CONTEXT);
+	await expectChord(whenLive(otherTeam), "forbidden");
+	otherTeam.release();
+	await expectChord(
+		guest.ask(
+			{ requestId: "invalid-entry", text: "Should fail", selected: [{ entry: Number.MAX_SAFE_INTEGER, index: 0 }] },
+			BACKGROUND_CONTEXT,
+		),
+		"invalid",
+	);
 
-	it("switches chat mode, shows chat messages, and answers a mention", async () => {
-		await browser.metrics(390, 844);
-		await browser.open(`http://127.0.0.1:${fixture.server.port}/s/${id}`);
-		await browser.click(".composer button.chat-mode");
-		await browser.wait(`document.querySelector('.composer button.chat-mode')?.getAttribute('aria-pressed')==='true'`);
+	await browser.evaluate(rightInput("@pi What should we check?"));
+	await browser.wait(`document.querySelector('${panel} button[type=submit]')?.disabled`);
+	await browser.click(`${rows}[data-own=true] .team-chat-select`);
+	await browser.click(`${rows}[data-message="${detail.entry}:${detail.index}"] .team-chat-select`);
+	await browser.click(`${panel} button[type=submit]`);
+	await browser.wait(
+		`document.querySelector('${rows}[data-kind=answer]')?.textContent.includes('Steps to reproduce')`,
+	);
+	const advisory = (await readFile(log, "utf8")).trim().split("\n");
+	assert.equal(advisory.length, 1);
+	assert.match(advisory[0], /Steps to reproduce/);
+	assert.match(advisory[0], /Guest reproduction detail/);
+	assert.match(advisory[0], /What should we check/);
+	assert.doesNotMatch(advisory[0], /Private side note|Other team only/);
+	assert.equal(await browser.evaluate("document.querySelectorAll('.messages .assistant').length"), 0);
 
-		await browser.evaluate(input(".composer textarea", "Lunch first?"));
-		await browser.click("button[aria-label=Send]");
-		await browser.wait(`document.querySelector('.chat-message .bubble')?.textContent.includes('Lunch first?')`);
-		assert.match(
-			await browser.evaluate<string>(`document.querySelector('.chat-message .speaker').textContent`),
-			/Owner · chat/,
-		);
-		await browser.wait(`document.querySelector('.composer button.chat-mode')?.textContent==='Chat · 1'`);
-		assert.equal(await browser.evaluate<number>(`document.querySelectorAll('.messages .assistant').length`), 0);
+	await browser.evaluate(setComposer("Existing task draft"));
+	await browser.click("[data-testid=team-select]");
+	await browser.click(`${rows}[data-own=true][data-kind=person] .team-chat-select`);
+	await browser.click("[data-testid=team-stage]");
+	await browser.wait(`${composerText}.includes('Steps to reproduce')`);
+	const staged = await browser.evaluate<string>(composerText);
+	assert.match(staged, /Existing task draft/);
+	assert.doesNotMatch(staged, /Private side note|Other team only/);
+	assert.equal((await readFile(log, "utf8")).trim().split("\n").length, 1, "staging does not call the model");
 
-		// The switch lives in the conversation: a page reload finds it on, and the message is still there.
-		await browser.open(`http://127.0.0.1:${fixture.server.port}/s/${id}`);
-		await browser.wait(`document.querySelector('.composer button.chat-mode')?.getAttribute('aria-pressed')==='true'`);
-		await browser.wait(`document.querySelector('.chat-message .bubble')?.textContent.includes('Lunch first?')`);
+	await browser.open(`${origin}/s/${two.id}`);
+	await browser.wait(`document.querySelector('.composer .draft-editor')`);
+	assert.equal(await browser.evaluate<string>(composerText), "");
+	await browser.open(`${origin}/s/${one.id}`);
+	await browser.wait(`document.querySelector('.composer .draft-editor')`);
+	await browser.wait(`${composerText}.includes('Steps to reproduce')`);
+	await browser.click(".composer button[aria-label=Send]");
+	await browser.wait(`document.querySelector('.messages .assistant')?.textContent.includes('Steps to reproduce')`);
+	const requests = (await readFile(log, "utf8")).trim().split("\n");
+	assert.equal(requests.length, 2);
+	assert.match(requests[1], /Existing task draft/);
+	assert.doesNotMatch(requests[1], /Private side note|Other team only|What should we check/);
+	await browser.click(".composer button.chat-mode");
+	await browser.wait(`!document.querySelector('${panel}')`);
+	await browser.click(".composer button.chat-mode");
+	await browser.wait(`document.querySelector('${panel}')?.textContent.includes('Guest reproduction detail')`);
 
-		await browser.evaluate(input(".composer textarea", "@pi where should we go?"));
-		await browser.click("button[aria-label=Send]");
-		await browser.wait(`document.querySelector('.messages .assistant')?.textContent.includes('Owner: Lunch first?')`);
-		// The mention shows what the owner wrote, from its entry's data, and how much chat went with it.
-		const mention = `[...document.querySelectorAll('.user:not(.chat-message) .bubble')].at(-1)`;
-		assert.equal(
-			await browser.evaluate<string>(`${mention}.querySelector('.bubble-note')?.textContent`),
-			"with 1 chat message",
-		);
-		assert.match(await browser.evaluate<string>(`${mention}.textContent`), /^Owner@pi where should we go\?/);
-		await browser.wait(`document.querySelector('.composer button.chat-mode')?.textContent==='Chat'`);
-	});
-
-	it("replies with the hover button and a long press, and jumps from a reply's quote to the original", async () => {
-		await browser.metrics(1280, 900);
-		const reply = (label: string) => `.messages [aria-label="Reply to ${label}"]`;
-		// Desktop: the button appears next to a person's message on hover.
-		const bubble = await browser.evaluate<{ x: number; y: number }>(
-			`(()=>{const r=document.querySelector('.chat-message .bubble').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`,
-		);
-		await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: bubble.x, y: bubble.y });
-		await browser.wait(`getComputedStyle(document.querySelector(${JSON.stringify(reply("Owner"))})).opacity==='1'`);
-		await browser.click(reply("Owner"));
-		await browser.wait(`document.querySelector('.composer .replying')?.textContent==='Replying to Owner'`);
-		await browser.click('.composer button[aria-label="Cancel reply"]');
-		await browser.wait(`!document.querySelector('.composer .replying')`);
-		await browser.click(reply("Owner"));
-		await browser.evaluate(input(".composer textarea", "The place downstairs"));
-		await browser.click("button[aria-label=Send]");
-		await browser.wait(`document.querySelector('.reply-quote')?.textContent==='Owner Lunch first?'`);
-		await browser.wait(`!document.querySelector('.composer .replying')`);
-
-		// The quoted line leads to the message it answers.
-		const original = await browser.evaluate<string>(
-			`document.querySelector('.chat-message').getAttribute('data-entry')`,
-		);
-		await browser.evaluate(`document.querySelector('.chat-message').classList.remove('flash')`);
-		await browser.click(".reply-quote");
-		await browser.wait(`document.querySelector('[data-entry="${original}"]').classList.contains('flash')`);
-
-		// Phone: a long press on Pi's answer starts a reply to it.
-		await browser.metrics(390, 844);
-		await browser.call("Emulation.setTouchEmulationEnabled", { enabled: true });
-		const answer = await browser.evaluate<{ x: number; y: number }>(
-			`(()=>{const e=[...document.querySelectorAll('.assistant[data-entry]')].at(-1);e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+Math.min(r.height/2,20)}})()`,
-		);
-		await browser.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [answer] });
-		await new Promise((resolve) => setTimeout(resolve, 1000)); // the long press needs 500 ms; leave room under load
-		await browser.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-		await browser.wait(`document.querySelector('.composer .replying')?.textContent==='Replying to Pi'`);
-		await browser.evaluate(input(".composer textarea", "Agreed"));
-		await browser.click("button[aria-label=Send]");
-		await browser.wait(
-			`[...document.querySelectorAll('.reply-quote')].some(e=>e.textContent.startsWith('Pi Echo:'))`,
-		);
-		await browser.call("Emulation.setTouchEmulationEnabled", { enabled: false });
-	});
+	await browser.metrics(390, 844);
+	await browser.open(`${origin}/s/${two.id}`);
+	await browser.click(".composer button.on[aria-pressed=false]");
+	await browser.wait(`document.querySelector('${rows}')?.textContent.includes('Other team only')`);
+	assert.equal(
+		await browser.evaluate(`document.querySelector('${panel}').textContent.includes('Steps to reproduce')`),
+		false,
+	);
 });

@@ -2,6 +2,8 @@ import { BACKGROUND_CONTEXT } from "@p2/app/v1";
 import { ChevronIcon, DiffBlock, FileIcon, RestoreIcon, useObject, useReadable } from "@p2/app/v1/web";
 import { useEffect, useId, useRef, useState } from "react";
 import { TurnChanges } from "./contract.ts";
+import { openFileChange } from "./file-change-panel.tsx";
+import { openPruneSheet } from "./prune-sheet.tsx";
 
 import "./review.css";
 
@@ -11,6 +13,8 @@ export function Review({ session, conversation, entry }: { session: string; conv
 	const server = useObject(TurnChanges, { session, conversation }, { variant: "owner" });
 	const last = useReadable(server?.last);
 	const restored = useReadable(server?.workspaceRestored);
+	const pruned = useReadable(server?.pruned);
+	const failure = useReadable(server?.failure);
 	type Api = NonNullable<typeof server>;
 	type Plan = Awaited<ReturnType<Api["previewFileRollback"]>>;
 	const [plan, setPlan] = useState<Plan>();
@@ -48,9 +52,17 @@ export function Review({ session, conversation, entry }: { session: string; conv
 		return () => {
 			active = false;
 		};
-	}, [server, entry, updated, restored]);
+	}, [server, entry, updated, restored, pruned]);
+	if (!server) return null;
+	if (failure?.conversation === conversation && failure.entry === entry)
+		return (
+			<section className="turn-review tr-status" aria-label="恢复点状态">
+				<strong>本轮未建立恢复点</strong>
+				<output className="muted">{failure.message}</output>
+			</section>
+		);
 	if (error) return <p className="muted">无法读取改动记录</p>;
-	if (!data?.available || !server) return null;
+	if (!data?.files.length) return null;
 	async function perform(action: () => Promise<void>) {
 		if (busy) return;
 		setBusy(true);
@@ -97,31 +109,27 @@ export function Review({ session, conversation, entry }: { session: string; conv
 				onClick={() => setExpanded(!expanded)}
 			>
 				<span>{`本次改动 ${data.files.length} 个文件`}</span>
-				{!totals.truncated && data.files.length > 0 && <Stats {...totals} />}
+				{!totals.truncated && <Stats {...totals} />}
 				<span className="tr-chevron">
 					<ChevronIcon />
 				</span>
 			</button>
 			<div id={listId} hidden={!expanded}>
-				{data.skipped > 0 && <p className="muted">{`跳过 ${data.skipped} 个不支持的文件或链接`}</p>}
 				{data.files.map((file) => (
-					<FileRow
+					<button
 						key={file.fileId}
-						rollback={() =>
-							void perform(async () => {
-								setOptions(undefined);
-								setMode("回退到本次任务之前");
-								setPlan(await server.previewFileRollback({ entry, fileId: file.fileId }, BACKGROUND_CONTEXT));
-							})
-						}
-						action={file.kind === "added" ? "新增" : file.kind === "deleted" ? "删除" : "修改"}
-						path={file.path}
-						external={/^(?:[a-z]:)?\//i.test(file.path)}
-						stats={file}
-						load={() =>
-							server.diff({ entry, fileId: file.fileId }, BACKGROUND_CONTEXT).then((result) => result.patch)
-						}
-					/>
+						type="button"
+						className="tr-file-button"
+						data-testid="open-file-change"
+						onClick={() => openFileChange(conversation, entry, file.fileId)}
+					>
+						<FileLabel
+							path={file.path}
+							action={file.kind === "added" ? "新增" : file.kind === "deleted" ? "删除" : "修改"}
+							external={/^(?:[a-z]:)?\//i.test(file.path)}
+							stats={file}
+						/>
+					</button>
 				))}
 			</div>
 			{data.restoredAt > 0 && <p className="muted">最近恢复 · {new Date(data.restoredAt).toLocaleString()}</p>}
@@ -201,6 +209,18 @@ export function Review({ session, conversation, entry }: { session: string; conv
 						</div>
 					)}
 				</details>
+			)}
+			{data.checkpointId && (
+				<footer className="tr-footer">
+					<button
+						type="button"
+						data-testid="open-prune"
+						disabled={busy}
+						onClick={() => openPruneSheet(conversation, entry)}
+					>
+						清除更早的恢复点
+					</button>
+				</footer>
 			)}
 			{busy && <output>正在校验文件…</output>}
 			{notice && <output>{notice}</output>}
@@ -311,7 +331,6 @@ function FileRow({
 	external,
 	stats,
 	load,
-	rollback,
 }: {
 	comparison?: { currentText: string; targetText: string };
 	action: string;
@@ -319,10 +338,8 @@ function FileRow({
 	external: boolean;
 	stats?: Counts;
 	load: () => Promise<string>;
-	rollback?: () => void;
 }) {
 	const [patch, setPatch] = useState<string>();
-	const split = path.lastIndexOf("/") + 1;
 	return (
 		<>
 			<details
@@ -341,26 +358,9 @@ function FileRow({
 				}}
 			>
 				<summary title={path}>
-					<FileIcon />
-					<span className="tr-path" translate="no">
-						<span>{path.slice(split)}</span>
-						{split > 0 && <small>{path.slice(0, split)}</small>}
-					</span>
-					{external && <span className="tr-external">[外部]</span>}
-					<span className="tr-kind">{action}</span>
-					{stats && <Stats {...stats} />}
-					<span className="tr-chevron">
-						<ChevronIcon />
-					</span>
+					<FileLabel path={path} action={action} external={external} stats={stats} />
 				</summary>
 				{patch !== undefined && <DiffBlock diff={patch} />}
-				{rollback && (
-					<div className="tr-rollback">
-						<button type="button" data-testid="rollback-file" onClick={rollback}>
-							回退此文件
-						</button>
-					</div>
-				)}
 			</details>
 			{comparison && (
 				<div className="tr-compare">
@@ -370,6 +370,35 @@ function FileRow({
 					<pre translate="no">{comparison.targetText}</pre>
 				</div>
 			)}
+		</>
+	);
+}
+
+function FileLabel({
+	path,
+	action,
+	external,
+	stats,
+}: {
+	path: string;
+	action: string;
+	external: boolean;
+	stats?: Counts | undefined;
+}) {
+	const split = path.lastIndexOf("/") + 1;
+	return (
+		<>
+			<FileIcon />
+			<span className="tr-path" translate="no">
+				<span>{path.slice(split)}</span>
+				{split > 0 && <small>{path.slice(0, split)}</small>}
+			</span>
+			{external && <span className="tr-external">[外部]</span>}
+			<span className="tr-kind">{action}</span>
+			{stats && <Stats {...stats} />}
+			<span className="tr-chevron">
+				<ChevronIcon />
+			</span>
 		</>
 	);
 }
