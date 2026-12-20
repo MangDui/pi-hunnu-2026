@@ -602,6 +602,7 @@ const Answer = memo(function Answer({ item }: { item: Extract<ChatItem, { type: 
 });
 
 const ItemView = memo(function ItemView({ item }: { item: ChatItem }) {
+	const footer = useContext(AnswerFooter);
 	switch (item.type) {
 		case "user":
 			return incoming(item) ? <Incoming item={item} /> : <UserMessage item={item} />;
@@ -615,15 +616,18 @@ const ItemView = memo(function ItemView({ item }: { item: ChatItem }) {
 			);
 		case "activity":
 			return (
-				<ActivityRow
-					rowKey={item.key}
-					steps={item.steps}
-					{...(item.entries ? { entries: item.entries } : {})}
-					{...(item.rows ? { rows: true } : {})}
-					working={item.working}
-					{...(item.startedAt ? { startedAt: item.startedAt } : {})}
-					{...(item.endedAt ? { endedAt: item.endedAt } : {})}
-				/>
+				<>
+					<ActivityRow
+						rowKey={item.key}
+						steps={item.steps}
+						{...(item.entries ? { entries: item.entries } : {})}
+						{...(item.rows ? { rows: true } : {})}
+						working={item.working}
+						{...(item.startedAt ? { startedAt: item.startedAt } : {})}
+						{...(item.endedAt ? { endedAt: item.endedAt } : {})}
+					/>
+					{item.footerEntryId !== undefined && footer?.(item.footerEntryId)}
+				</>
 			);
 		case "answer":
 			return <Answer item={item} />;

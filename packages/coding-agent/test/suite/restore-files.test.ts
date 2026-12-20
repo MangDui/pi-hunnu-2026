@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../src/config.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -222,23 +222,23 @@ it("runs the CLI preview, cancel and confirmation flows without starting extra m
 	const { data } = fixture();
 	vi.stubEnv(ENV_AGENT_DIR, data);
 	const manager = SessionManager.create(data, data);
-	let call = 0;
-	const harness = await createHarness({
-		sessionManager: manager,
-		extensionFactories: [
-			turnChanges,
-			(pi) => {
-				pi.on("turn_end", () => {
-					writeFileSync(join(harness.tempDir, "demo.txt"), String(++call));
-				});
-			},
-		],
-	});
+	const harness = await createHarness({ sessionManager: manager, extensionFactories: [turnChanges] });
 	try {
 		const read = () => readFileSync(join(harness.tempDir, "demo.txt"), "utf8");
-		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("write", { path: "demo.txt", content: "1" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("first"),
+			fauxAssistantMessage("chat"),
+			fauxAssistantMessage(fauxToolCall("write", { path: "demo.txt", content: "2" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("second"),
+		]);
 		await harness.session.prompt("one");
+		const first = manager.getLeafId();
+		await harness.session.prompt("chat");
 		await harness.session.prompt("two");
+		const entries = manager.getBranch().map((e) => e.id);
+		const history = new TurnHistory(data, `cli:${manager.getSessionId()}`);
+		expect(await history.pruneCandidates(harness.tempDir, entries)).toEqual([first, manager.getLeafId()]);
 		let allow = false;
 		harness.session.extensionRunner.setUIContext(
 			createTestUiContext({
@@ -258,7 +258,99 @@ it("runs the CLI preview, cancel and confirmation flows without starting extra m
 		allow = true;
 		await harness.session.prompt("/restore-files");
 		expect(read()).toBe("1");
-		expect(call).toBe(2);
+		expect(harness.eventsOfType("turn_start")).toHaveLength(5);
+		expect(manager.getBranch().filter((e) => e.type === "message" && e.message.role === "user")).toHaveLength(3);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+it("shares the preimage for concurrent tools and avoids all writes when changes cancel out", async () => {
+	const { cwd, store, service, write } = fixture();
+	write("a", "original");
+	const start = vi.spyOn(store, "start");
+	const save = vi.spyOn(store, "save");
+	const tracking = service.track(cwd, "parallel");
+	await Promise.all(
+		["unknown", "bash"].map(async (name) => {
+			expect(await tracking.beforeTool(name, {})).toBeUndefined();
+			write("a", "intermediate");
+		}),
+	);
+	expect(start).toHaveBeenCalledTimes(1);
+	expect((await start.mock.results[0].value).before.content.get("a").toString()).toBe("original");
+	write("a", "original");
+	expect((await tracking.finish("same", "completed"))?.files).toEqual([]);
+	expect(save).not.toHaveBeenCalled();
+	expect(existsSync(store.dir)).toBe(false);
+	const busy = await service.start(cwd);
+	const blocked = service.track(cwd, "busy");
+	expect(await blocked.beforeTool("write", {})).toContain("工作区正忙");
+	await expect(blocked.finish("blocked", "failed")).rejects.toThrow("工作区正忙");
+	await busy.release();
+});
+
+it("archives script changes on model failure and restores both additions and deletions", async () => {
+	const { data } = fixture();
+	vi.stubEnv(ENV_AGENT_DIR, data);
+	const manager = SessionManager.create(data, data);
+	const harness = await createHarness({
+		sessionManager: manager,
+		extensionFactories: [turnChanges],
+		initialActiveToolNames: ["bash"],
+	});
+	try {
+		const cwd = harness.tempDir;
+		const store = new TurnHistory(data, `cli:${manager.getSessionId()}`);
+		const service = new RestoreService(store);
+		const shell = (command: string) =>
+			fauxAssistantMessage(fauxToolCall("bash", { command }), { stopReason: "toolUse" });
+		harness.setResponses([
+			shell("printf original > original.txt"),
+			fauxAssistantMessage("ready"),
+			shell("printf new > added.txt && rm original.txt && exit 1"),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid_api_key" }),
+		]);
+		await harness.session.prompt("create");
+		const entry = manager.getLeafId()!;
+		await harness.session.prompt("replace");
+		const branch = { cwd, entries: manager.getBranch().map((e) => e.id) };
+		const records = await service.checkpoints(branch);
+		expect(records).toHaveLength(2);
+		const changed = await store.load(records[0].entry);
+		expect(changed?.outcome).toBe("failed");
+		expect(changed?.files.map((f) => f.kind)).toEqual(["added", "deleted"]);
+		const plan = await service.preview(branch, { entry, scope: "workspace", fileIds: [] });
+		expect(readFileSync(join(cwd, "added.txt"), "utf8")).toBe("new");
+		await service.execute(branch, plan.planId, plan.confirmationToken, plan.planId);
+		expect(readFileSync(join(cwd, "original.txt"), "utf8")).toBe("original");
+		expect(existsSync(join(cwd, "added.txt"))).toBe(false);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+it("reports a failed archive and releases both locks for the next write", async () => {
+	const { data } = fixture();
+	vi.stubEnv(ENV_AGENT_DIR, data);
+	const manager = SessionManager.create(data, data);
+	const harness = await createHarness({ sessionManager: manager, extensionFactories: [turnChanges] });
+	try {
+		const notify = vi.fn();
+		harness.session.extensionRunner.setUIContext(createTestUiContext({ notify }), "tui");
+		const store = new TurnHistory(data, `cli:${manager.getSessionId()}`);
+		vi.spyOn(TurnHistory.prototype, "save").mockRejectedValueOnce(new Error("disk full"));
+		harness.setResponses(
+			["1", "2"].flatMap((content) => [
+				fauxAssistantMessage(fauxToolCall("write", { path: "a", content }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]),
+		);
+		await harness.session.prompt("one");
+		expect(notify).toHaveBeenCalledWith(expect.stringMatching(/无法回退.*disk full/), "warning");
+		expect(await store.load(manager.getLeafId()!)).toBeUndefined();
+		await harness.session.prompt("two");
+		expect((await store.load(manager.getLeafId()!))?.files).toHaveLength(1);
 	} finally {
 		harness.cleanup();
 	}

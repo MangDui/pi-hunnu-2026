@@ -114,6 +114,11 @@ export function Review({ session, conversation, entry }: { session: string; conv
 					<ChevronIcon />
 				</span>
 			</button>
+			{data.skipped > 0 && (
+				<p className="muted">
+					另有 {data.skipped} 个文件未覆盖，仅支持 10 MiB 以内的普通文本文件。未覆盖的文件无法回退。
+				</p>
+			)}
 			<div id={listId} hidden={!expanded}>
 				{data.files.map((file) => (
 					<button

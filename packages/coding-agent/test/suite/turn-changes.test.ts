@@ -11,6 +11,45 @@ import { createHarness, createTestUiContext } from "./harness.ts";
 
 const temp = () => mkdtempSync(join(tmpdir(), "pi-review-"));
 
+it("skips workspace scans and checkpoints for 100 chat replies and a read", async () => {
+	const dir = temp();
+	vi.stubEnv(ENV_AGENT_DIR, dir);
+	const manager = SessionManager.create(dir, dir);
+	const harness = await createHarness({
+		sessionManager: manager,
+		extensionFactories: [turnChanges],
+		initialActiveToolNames: ["read"],
+	});
+	const starts = vi.spyOn(TurnHistory.prototype, "start");
+	const finishes = vi.spyOn(TurnHistory.prototype, "finish");
+	try {
+		writeFileSync(join(harness.tempDir, "sample.txt"), "original");
+		harness.setResponses(Array.from({ length: 100 }, () => fauxAssistantMessage("ok")));
+		for (let i = 0; i < 100; i++) await harness.session.prompt(`chat ${i}`);
+		const history = new TurnHistory(dir, `cli:${manager.getSessionId()}`);
+		const entries = manager
+			.getBranch()
+			.filter((e) => e.type === "message" && e.message.role === "assistant")
+			.map((e) => e.id);
+		expect(entries).toHaveLength(100);
+		expect(harness.faux.state.callCount).toBe(100);
+		const saved = await history.pruneCandidates(harness.tempDir, entries);
+		expect([starts.mock.calls.length, finishes.mock.calls.length, saved.length]).toEqual([0, 0, 0]);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("read", { path: "sample.txt" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("read"),
+		]);
+		await harness.session.prompt("read");
+		expect(starts).not.toHaveBeenCalled();
+		expect(finishes).not.toHaveBeenCalled();
+	} finally {
+		starts.mockRestore();
+		finishes.mockRestore();
+		harness.cleanup();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 60000);
+
 it("publishes one verified blob for repeated files in concurrent snapshot batches", async () => {
 	const dir = temp();
 	const history = new TurnHistory(dir, "first");
@@ -73,8 +112,7 @@ it("records a continued task once under its final assistant entry", async () => 
 			turnChanges,
 			(pi) => {
 				pi.on("turn_end", () => {
-					if (++count === 1) {
-						writeFileSync(join(harness.tempDir, "a.txt"), "middle");
+					if (++count === 2) {
 						return {
 							entries: [
 								{
@@ -87,7 +125,6 @@ it("records a continued task once under its final assistant entry", async () => 
 							continue: true,
 						};
 					}
-					writeFileSync(join(harness.tempDir, "a.txt"), "end");
 				});
 			},
 		],
@@ -96,7 +133,12 @@ it("records a continued task once under its final assistant entry", async () => 
 		const notify = vi.fn();
 		harness.session.extensionRunner.setUIContext(createTestUiContext({ notify }), "tui");
 		writeFileSync(join(harness.tempDir, "a.txt"), "start");
-		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("last")]);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("write", { path: "a.txt", content: "middle" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("first"),
+			fauxAssistantMessage(fauxToolCall("write", { path: "a.txt", content: "end" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("last"),
+		]);
 		await harness.session.prompt("edit");
 		expect(notify).toHaveBeenCalledExactlyOnceWith(
 			expect.stringContaining("本次改动 1 个文件 · /turn-changes"),
@@ -104,11 +146,11 @@ it("records a continued task once under its final assistant entry", async () => 
 		);
 		const history = new TurnHistory(dir, `cli:${sessionManager.getSessionId()}`);
 		const answers = sessionManager.getBranch().filter((e) => e.type === "message" && e.message.role === "assistant");
-		expect(answers).toHaveLength(2);
-		expect(await history.load(answers[0].id)).toBeUndefined();
-		const record = await history.load(answers[1].id);
+		expect(answers).toHaveLength(4);
+		for (const answer of answers.slice(0, -1)) expect(await history.load(answer.id)).toBeUndefined();
+		const record = await history.load(answers[3].id);
 		expect(record?.files).toHaveLength(1);
-		const patch = await history.diff(answers[1].id, record!.files[0].fileId);
+		const patch = await history.diff(answers[3].id, record!.files[0].fileId);
 		expect(patch).toContain("-start");
 		expect(patch).toContain("+end");
 		expect(patch).not.toContain("middle");
@@ -279,6 +321,7 @@ it("compares net text changes, keeps immutable diffs and isolates sessions", asy
 		expect(await new TurnHistory(dir, "b").load("1")).toBeUndefined();
 		await expect(history.diff("1", "../edit")).rejects.toThrow();
 		expect((await history.finish(await history.start(dir), "2", "completed")).files).toEqual([]);
+		expect(await history.load("2")).toBeUndefined();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -288,23 +331,19 @@ it("clears only the confirmed older recovery points and frees unreferenced conte
 	const dir = temp();
 	vi.stubEnv(ENV_AGENT_DIR, dir);
 	const sessionManager = SessionManager.create(dir, dir);
-	const versions = ["first version\n", "second version\n"];
-	const harness = await createHarness({
-		sessionManager,
-		extensionFactories: [
-			turnChanges,
-			(pi) => {
-				pi.on("turn_end", () => {
-					writeFileSync(join(harness.tempDir, "a.txt"), versions.shift() ?? "");
-				});
-			},
-		],
-	});
+	const harness = await createHarness({ sessionManager, extensionFactories: [turnChanges] });
 	try {
 		const file = join(harness.tempDir, "a.txt");
 		writeFileSync(file, "original version");
 		const store = new TurnHistory(dir, `cli:${sessionManager.getSessionId()}`);
-		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		harness.setResponses(
+			["first", "second"].flatMap((version) => [
+				fauxAssistantMessage(fauxToolCall("write", { path: "a.txt", content: `${version} version\n` }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(version),
+			]),
+		);
 		await harness.session.prompt("first edit");
 		const first = sessionManager.getLeafId()!;
 		const original = Object.values((await store.load(first))!.before.files)[0];
@@ -334,6 +373,47 @@ it("clears only the confirmed older recovery points and frees unreferenced conte
 		expect(await otherSession.diff("other", other.files[0].fileId)).toContain("+another session's content");
 		expect(readFileSync(file, "utf8")).toBe("second version\n");
 	} finally {
+		harness.cleanup();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("checks the written file when a CLI task is cancelled during settlement", async () => {
+	const dir = temp();
+	vi.stubEnv(ENV_AGENT_DIR, dir);
+	const manager = SessionManager.create(dir, dir);
+	const started = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const harness = await createHarness({
+		sessionManager: manager,
+		extensionFactories: [
+			turnChanges,
+			(pi) => {
+				pi.on("agent_before_settle", async () => {
+					started.resolve();
+					await resume.promise;
+				});
+			},
+		],
+	});
+	try {
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("write", { path: "a", content: "saved" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		const prompt = harness.session.prompt("write");
+		await started.promise;
+		const abort = harness.session.abort();
+		resume.resolve();
+		await Promise.all([abort, prompt]);
+		const store = new TurnHistory(dir, `cli:${manager.getSessionId()}`);
+		const record = await store.load(manager.getLeafId()!);
+		expect(record?.outcome).toBe("aborted");
+		expect(record?.files[0].path).toBe("a");
+		const next = await store.start(harness.tempDir);
+		await next.release();
+	} finally {
+		resume.resolve();
 		harness.cleanup();
 		rmSync(dir, { recursive: true, force: true });
 	}

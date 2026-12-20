@@ -10,6 +10,32 @@ import { TurnChanges } from "../../plugins/turn-changes/contract.ts";
 import { Browser, browserTests } from "./browser.ts";
 import { holdIn, startFixture, until } from "./helpers.ts";
 
+test("100 chat replies create no checkpoints", async () => {
+	const fixture = await startFixture();
+	try {
+		const owner = fixture.browser();
+		const cwd = join(fixture.workspace, "chat-only");
+		await mkdir(cwd);
+		await writeFile(join(cwd, "sample.txt"), "original");
+		const { id: session } = await (await holdIn(owner, Sessions, {}, "owner")).create({ cwd }, BACKGROUND_CONTEXT);
+		const params = { session, conversation: 1 };
+		const chat = await holdIn(owner, Chat, params, "participant");
+		const review = await holdIn(owner, TurnChanges, params, "owner");
+		let last: string | undefined;
+		for (let i = 0; i < 100; i++) {
+			await chat.send({ text: `chat ${i}`, requestId: `chat-${i}` }, BACKGROUND_CONTEXT);
+			last = await until(review.last, (v) => !!v && v !== last, 30000);
+			await until(chat.view, (v) => !!v && !(v.docs["pi.live"] as LiveState | undefined)?.run, 10000);
+		}
+		assert.equal((await review.listCheckpoints(BACKGROUND_CONTEXT)).length, 0);
+		await chat.send({ text: 'read {"path":"sample.txt"}', requestId: "read" }, BACKGROUND_CONTEXT);
+		const read = await until(review.last, (v) => !!v && v !== last, 30000);
+		assert.equal((await review.list({ entry: Number(read?.split(":")[1]) }, BACKGROUND_CONTEXT)).available, false);
+	} finally {
+		await fixture.close();
+	}
+});
+
 test("review a write on the final answer in its conversation", async () => {
 	const fixture = await startFixture();
 	try {
@@ -102,6 +128,10 @@ test("select only web-a.txt and verify the Version 3 to Version 2 restore", { sk
 			replies.push(Number(last.split(":")[1]));
 			await until(chat.view, (v) => !!v && !(v.docs["pi.live"] as LiveState | undefined)?.run, 10000);
 		}
+		assert.deepEqual(
+			(await review.listCheckpoints(BACKGROUND_CONTEXT)).map((record) => Number(record.entry)),
+			[replies[4], replies[1], replies[0]],
+		);
 		browser = await Browser.start();
 		const tab = browser;
 		await tab.metrics(1280, 1000);
@@ -132,14 +162,15 @@ test("select only web-a.txt and verify the Version 3 to Version 2 restore", { sk
 		await tab.wait(`document.querySelector('${second} .tr-receipt')?.textContent.includes('Version 2')`);
 		assert.equal(await readFile(join(cwd, "web-a.txt"), "utf8"), "Version 2");
 		assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "unchanged");
+		for (const entry of replies) assert.ok(chat.view.value?.entries.some((item) => item.id === entry));
 		for (const index of [2, 3]) {
 			const answer = `.assistant[data-entry="${replies[index]}"]`;
 			await tab.wait(`document.querySelector('${answer}')`);
-			assert.equal(await tab.evaluate(`!!document.querySelector('${answer} .turn-review')`), false);
+			assert.equal(await tab.evaluate(`!!document.querySelector('${answer} [data-testid=turn-changes]')`), false);
 		}
 		assert.equal(
-			await tab.evaluate("document.querySelector('.messages')?.textContent.includes('个文件未存档')"),
-			false,
+			await tab.evaluate("document.querySelector('.messages')?.textContent.includes('个文件未覆盖')"),
+			true,
 		);
 		const sheet = "[data-testid=prune-checkpoints]";
 		await click("[data-testid=open-prune]");
@@ -152,7 +183,10 @@ test("select only web-a.txt and verify the Version 3 to Version 2 restore", { sk
 		await tab.wait(`document.querySelector('${sheet} output')?.textContent.includes('已清除 1 个恢复点')`);
 		assert.equal((await review.list({ entry: replies[0] }, BACKGROUND_CONTEXT)).available, false);
 		for (const entry of replies.slice(1)) {
-			assert.equal((await review.list({ entry }, BACKGROUND_CONTEXT)).available, true);
+			assert.equal(
+				(await review.list({ entry }, BACKGROUND_CONTEXT)).available,
+				[replies[1], replies[4]].includes(entry),
+			);
 		}
 		assert.equal(await readFile(join(cwd, "web-a.txt"), "utf8"), "Version 2");
 
@@ -162,11 +196,14 @@ test("select only web-a.txt and verify the Version 3 to Version 2 restore", { sk
 		for (let index = 0; index < 13; index++) {
 			await writeFile(join(cwd, `large-${index}.txt`), largeText);
 		}
-		await chat.send({ text: "Snapshot limit", requestId: "snapshot-limit" }, BACKGROUND_CONTEXT);
+		await chat.send(
+			{ text: 'write {"path":"limit.txt","content":"changed"}', requestId: "snapshot-limit" },
+			BACKGROUND_CONTEXT,
+		);
 		await until(review.failure, (failure) => !!failure?.message.includes("128 MiB"));
 		await tab.evaluate("document.querySelector('.to-bottom')?.click()");
 		await tab.wait(
-			"document.querySelector('.assistant .tr-status')?.textContent.includes('本轮未建立恢复点') && document.querySelector('.assistant .tr-status output')?.textContent.includes('128 MiB')",
+			"Array.from(document.querySelectorAll('.assistant .tr-status')).some(el=>el.textContent.includes('本轮未建立恢复点') && el.textContent.includes('128 MiB'))",
 		);
 	} finally {
 		await browser?.close();
@@ -272,6 +309,55 @@ test("review and roll back a long diff in the side panel and phone sheet", { ski
 		await click("[data-testid=restore-all]");
 		await browser.wait("document.querySelector('[data-testid=restore-plan]')?.textContent.includes('无需恢复')");
 		await click("[data-testid=cancel-restore]");
+	} finally {
+		await browser?.close();
+		await fixture.close();
+	}
+});
+
+test("stopping a script preserves changes already written and releases the workspace", async () => {
+	const fixture = await startFixture({ web: browserTests });
+	let browser: Browser | undefined;
+	try {
+		const owner = fixture.browser();
+		const cwd = join(fixture.workspace, "stop");
+		await mkdir(cwd);
+		const { id: session } = await (await holdIn(owner, Sessions, {}, "owner")).create({ cwd }, BACKGROUND_CONTEXT);
+		const params = { session, conversation: 1 };
+		const chat = await holdIn(owner, Chat, params, "participant");
+		const review = await holdIn(owner, TurnChanges, params, "owner");
+		const command =
+			process.platform === "win32"
+				? "Set-Content changed.txt saved -NoNewline; Write-Output ready; Start-Sleep 8"
+				: "printf saved > changed.txt; printf ready; sleep 8";
+		await chat.send({ text: `bash ${JSON.stringify({ command })}`, requestId: "stop" }, BACKGROUND_CONTEXT);
+		await until(
+			chat.view,
+			(v) =>
+				(v?.docs["pi.live"] as LiveState | undefined)?.tools?.some((t) => t.output?.trim() === "ready") === true,
+			15000,
+		);
+		assert.equal(await readFile(join(cwd, "changed.txt"), "utf8"), "saved");
+		await chat.stop(BACKGROUND_CONTEXT);
+		const last = await until(review.last, (v) => !!v, 15000);
+		const entry = Number(last?.split(":")[1]);
+		const data = await review.list({ entry }, BACKGROUND_CONTEXT);
+		assert.equal(data.files[0]?.path, "changed.txt");
+		if (browserTests) {
+			browser = await Browser.start();
+			await browser.signIn(fixture.owner);
+			await browser.open(`http://127.0.0.1:${fixture.server.port}/s/${session}`);
+			await browser.wait(
+				"document.querySelector('[data-testid=open-file-change]')?.textContent.includes('changed.txt')",
+			);
+		}
+		const plan = await review.previewFileRollback({ entry, fileId: data.files[0].fileId }, BACKGROUND_CONTEXT);
+		assert.equal(await readFile(join(cwd, "changed.txt"), "utf8"), "saved");
+		await review.executeRestore(
+			{ planId: plan.planId, confirmationToken: plan.confirmationToken, operationId: plan.planId },
+			BACKGROUND_CONTEXT,
+		);
+		await assert.rejects(readFile(join(cwd, "changed.txt")), { code: "ENOENT" });
 	} finally {
 		await browser?.close();
 		await fixture.close();

@@ -20,6 +20,7 @@ import {
 	type Snapshot,
 	type StoredReview,
 	type TurnHistory,
+	WorkspaceBlocked,
 	workspaceLock,
 } from "./history.ts";
 
@@ -126,6 +127,34 @@ export class RestoreService {
 	}
 	start(cwd: string, summary = "") {
 		return this.store.start(cwd, summary, (root) => this.recover(root));
+	}
+	/** One shared initialization per reply, including when the first tool calls race. */
+	track(cwd: string, summary: string) {
+		let pending: ReturnType<RestoreService["start"]> | undefined;
+		return {
+			get started() {
+				return pending !== undefined;
+			},
+			beforeTool: async (name: string, input: Record<string, unknown>) => {
+				pending ??= this.start(cwd, summary);
+				try {
+					await (await pending).trackTool(name, input);
+				} catch (error) {
+					// Other capture failures are reported by finish, including when the tool was cancelled.
+					if (error instanceof WorkspaceBlocked) return error.message;
+				}
+				return undefined;
+			},
+			finish: async (entry: string | undefined, outcome: string) => {
+				if (pending) return this.store.finish(await pending, entry, outcome);
+				return undefined;
+			},
+			release: async () => {
+				// start releases its own lease on failure; only successful starts need cleanup.
+				const run = await pending?.catch(() => undefined);
+				await run?.release();
+			},
+		};
 	}
 	async candidates(branch: Branch, entry: string) {
 		const root = await realpath(branch.cwd);

@@ -131,6 +131,9 @@ export function patchFor(path: string, before: Buffer, after: Buffer, added: boo
 	return patch.length > 64000 ? `${patch.slice(0, 64000)}\n… 差异已截断` : patch;
 }
 
+/** Writes cannot proceed while a restore or another writer owns the workspace. */
+export class WorkspaceBlocked extends Error {}
+
 /** Share the same advisory lock across CLI and p2, even with separate data directories. */
 export async function workspaceLock(
 	root: string,
@@ -140,7 +143,7 @@ export async function workspaceLock(
 	try {
 		return await lockfile.lock(key, { realpath: false, stale: 30000, retries });
 	} catch {
-		throw new Error("工作区正忙，请在其他任务结束后重试");
+		throw new WorkspaceBlocked("工作区正忙，请在其他任务结束后重试");
 	}
 }
 
@@ -242,7 +245,11 @@ export class TurnHistory {
 			throw new Error("请在具体项目目录中使用改动审阅");
 		const release = await workspaceLock(root);
 		try {
-			await recover?.(root);
+			try {
+				await recover?.(root);
+			} catch (error) {
+				throw new WorkspaceBlocked(`恢复中断检查失败 · ${String(error)}`, { cause: error });
+			}
 			const before = await this.capture(root);
 			const external = new Map<string, string>();
 			// Serialize preimages so parallel calls cannot replace the first version of a file.
@@ -280,6 +287,7 @@ export class TurnHistory {
 				before,
 				taskId: randomUUID(),
 				external,
+				tracked: () => queue,
 				trackTool,
 				release,
 				summary: summary.replace(/\s+/g, " ").slice(0, 100),
@@ -463,29 +471,22 @@ export class TurnHistory {
 		return { content, skipped, rules, size };
 	}
 
-	async finish(run: Awaited<ReturnType<TurnHistory["start"]>>, endEntryId: string, outcome: string): Promise<Review> {
+	async finish(
+		run: Awaited<ReturnType<TurnHistory["start"]>>,
+		endEntryId: string | undefined,
+		outcome: string,
+	): Promise<Review> {
 		let releaseContents: (() => Promise<void>) | undefined;
 		try {
+			await run.tracked();
 			const after = await this.capture(run.root, run.before.rules, false);
 			for (const path of run.external.values()) await this.captureExternal(after, path);
-			releaseContents = await this.lockContents();
 			const skipped = new Set([...run.before.skipped, ...after.skipped]);
 			const files: Change[] = [];
-			const oldVersions = new Map<string, string>(),
-				newVersions = new Map<string, string>();
-			const all = [...after.content]
-				.filter(([path]) => !skipped.has(path))
-				.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-			for (let i = 0; i < all.length; i += 12) {
-				const batch = all.slice(i, i + 12);
-				const ids = await Promise.all(batch.map(([, bytes]) => this.save(bytes)));
-				for (const [index, [name]] of batch.entries()) newVersions.set(name, ids[index]);
-			}
 			for (const path of [...new Set([...run.before.content.keys(), ...after.content.keys()])].sort()) {
 				const old = run.before.content.get(path),
 					next = after.content.get(path);
 				if (skipped.has(path) || (old && next && old.equals(next))) continue;
-				if (old) oldVersions.set(path, await this.save(old));
 				const lines =
 					tooManyLines(old) || tooManyLines(next)
 						? undefined
@@ -505,6 +506,8 @@ export class TurnHistory {
 					truncated: !lines,
 				});
 			}
+			if (endEntryId === undefined)
+				throw new Error(files.length ? "文件已变化，但没有可关联的持久化回复" : "没有可关联的持久化回复");
 			const review: Review = {
 				version: 1,
 				workspaceId: digest(run.root),
@@ -515,6 +518,23 @@ export class TurnHistory {
 				files,
 				skipped: [...skipped].sort(),
 			};
+			if (!files.length) return review;
+			const oldVersions = new Map<string, string>(),
+				newVersions = new Map<string, string>();
+			releaseContents = await this.lockContents();
+			// A workspace restore needs even the files this reply left untouched.
+			const all = [...after.content]
+				.filter(([path]) => !skipped.has(path))
+				.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+			for (let i = 0; i < all.length; i += 12) {
+				const batch = all.slice(i, i + 12);
+				const ids = await Promise.all(batch.map(([, bytes]) => this.save(bytes)));
+				for (const [index, [name]] of batch.entries()) newVersions.set(name, ids[index]);
+			}
+			for (const { path } of files) {
+				const old = run.before.content.get(path);
+				if (old) oldVersions.set(path, await this.save(old));
+			}
 			const record: StoredReview = {
 				...review,
 				before: { files: Object.fromEntries(oldVersions), skipped: review.skipped },

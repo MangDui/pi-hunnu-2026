@@ -80,7 +80,7 @@ async function showEmptyReview(ctx: ExtensionContext, message: string) {
 }
 
 export default function turnChanges(pi: ExtensionAPI) {
-	let pending: Awaited<ReturnType<TurnHistory["start"]>> | undefined;
+	let pending: ReturnType<RestoreService["track"]> | undefined;
 	let reason: string | undefined;
 	let active = false;
 	let lastEntry: string | undefined;
@@ -95,7 +95,7 @@ export default function turnChanges(pi: ExtensionAPI) {
 		lastEntry = undefined;
 		reason = undefined;
 	});
-	pi.on("before_agent_start", async (event, ctx) => {
+	pi.on("before_agent_start", (event, ctx) => {
 		if (active) return;
 		active = true;
 		reason = undefined;
@@ -108,55 +108,50 @@ export default function turnChanges(pi: ExtensionAPI) {
 			reason = "请先信任该项目，再执行新任务以记录改动。";
 			return;
 		}
-		try {
-			pending = await new RestoreService(history(ctx)).start(
-				ctx.cwd,
-				event.messageType === "user" ? event.prompt : "",
-			);
-		} catch (error) {
-			reason = String(error);
-			if (ctx.mode === "tui") ctx.ui.notify(`本轮未建立恢复点 · ${reason}`, "warning");
-		}
+		pending = new RestoreService(history(ctx)).track(ctx.cwd, event.messageType === "user" ? event.prompt : "");
 	});
 	pi.on("tool_call", async (event) => {
-		if (reason && /工作区正忙|未完成恢复|恢复中断/.test(reason)) return { block: true, reason };
-		await pending?.trackTool(event.toolName, event.input);
+		if (!pending) return;
+		if (
+			["read", "grep", "find", "ls"].includes(event.toolName) &&
+			pi.getAllTools().some((tool) => tool.name === event.toolName && tool.sourceInfo.source === "builtin")
+		)
+			return;
+		const block = await pending.beforeTool(event.toolName, event.input);
+		if (block) return { block: true, reason: block };
 	});
 	pi.on("turn_end", (event) => {
 		lastEntry = event.messageEntryId;
 	});
 	pi.on("agent_settled", async (event, ctx) => {
 		try {
-			if (!pending) return;
+			if (!pending?.started) return;
 			const answer = ctx.sessionManager
 				.getBranch()
 				.findLast((e) => e.type === "message" && e.message.role === "assistant" && e.id === lastEntry);
-			if (!answer || !ctx.sessionManager.getSessionFile()) {
-				await pending.release();
-				reason = "本次没有可持久化的回复，未保存改动。";
-				return;
-			}
+
 			const outcome = event.aborted
 				? "aborted"
-				: answer.type === "message" && answer.message.role === "assistant" && answer.message.stopReason === "error"
+				: answer?.type === "message" && answer.message.role === "assistant" && answer.message.stopReason === "error"
 					? "failed"
 					: "completed";
-			const review = await history(ctx).finish(pending, answer.id, outcome);
+			const review = await pending.finish(ctx.sessionManager.getSessionFile() ? answer?.id : undefined, outcome);
+			if (!review) return;
 			if (ctx.mode === "tui") {
 				const hint = review.files.length
 					? `本次改动 ${review.files.length} 个文件 · /turn-changes 查看差异或回退`
 					: "";
 				const skipped = review.skipped.length;
 				if (skipped) {
-					const warning = `有 ${skipped} 个文件未存档（单文件上限 10 MiB，仅支持普通文本文件）`;
+					const warning = `有 ${skipped} 个文件未存档，无法回退（单文件上限 10 MiB，仅支持普通文本文件）`;
 					ctx.ui.notify(hint ? `${hint} · ${warning}` : warning, "warning");
 				} else if (hint) {
 					ctx.ui.notify(hint, "info");
 				}
 			}
 		} catch (error) {
-			reason = String(error);
-			ctx.ui.notify(`本轮未建立恢复点 · ${reason}`, "warning");
+			reason = `本轮未建立恢复点，无法回退 · ${String(error)}`;
+			ctx.ui.notify(reason, "warning");
 		} finally {
 			active = false;
 			pending = undefined;
@@ -273,7 +268,10 @@ export default function turnChanges(pi: ExtensionAPI) {
 				.findLast((e) => e.type === "message" && e.message.role === "assistant");
 			const review = answer && (await store.load(answer.id));
 			if (!review) {
-				await showEmptyReview(ctx, "当前回复没有改动记录。");
+				await showEmptyReview(
+					ctx,
+					answer && answer.id === lastEntry ? "本次任务在审阅范围内没有文件改动。" : "当前回复没有改动记录。",
+				);
 				return;
 			}
 			const note = review.skipped.length ? `（跳过 ${review.skipped.length} 个不支持的文件或链接）` : "";
