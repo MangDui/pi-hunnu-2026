@@ -142,3 +142,264 @@
 	min-height: var(--row);
 	margin-inline: auto;
 }
+
+.team-chat-header {
+	display: grid;
+	gap: var(--s2);
+	padding: var(--s3) var(--x);
+	border-bottom: 1px solid var(--line);
+}
+
+.team-chat-header .team-chat-controls .input {
+	flex: 1;
+	min-width: 0;
+}
+
+.team-chat-model-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--s2);
+}
+
+.team-chat-header .team-chat-model-row .input {
+	flex: 1;
+	min-width: 0;
+}
+
+.team-chat-tabs {
+	display: flex;
+	align-items: stretch;
+	gap: var(--s1);
+}
+
+.team-chat-tab {
+	flex: 1;
+	min-height: var(--row);
+	border: 0;
+	border-bottom: 2px solid transparent;
+	background: transparent;
+	color: var(--muted);
+	font: inherit;
+	cursor: pointer;
+}
+
+.team-chat-tab[aria-selected="true"] {
+	border-bottom-color: var(--text);
+	color: var(--text);
+	font-weight: var(--fw-strong);
+}
+
+.team-chat-chat {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-height: 0;
+}
+
+.team-chat-scroll {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	padding: var(--s3) var(--x);
+}
+
+.team-chat-banner {
+	margin: 0;
+	padding: var(--s2) var(--x);
+	border-bottom: 1px solid var(--line);
+}
+
+.form-error {
+	margin: 0;
+	color: var(--bad);
+}
+
+.form-notice {
+	margin: 0;
+	color: var(--muted);
+}
+
+.team-chat-details {
+	border-top: 1px solid var(--line);
+	padding: var(--s1) var(--x);
+}
+
+.team-chat-details > summary {
+	min-height: var(--row);
+	padding-block: var(--s2);
+	cursor: pointer;
+	color: var(--muted);
+}
+
+.team-chat-panel-section {
+	display: grid;
+	gap: var(--s2);
+	padding-bottom: var(--s2);
+}
+
+.team-chat-ref-row,
+.team-chat-memory-row,
+.team-chat-rec-row,
+.team-chat-history-list li,
+.team-chat-source-list li {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: var(--s2);
+	padding-block: var(--s2);
+	border-bottom: 1px solid var(--line);
+	overflow-wrap: anywhere;
+}
+
+.team-chat-ref-row > span,
+.team-chat-memory-row > div,
+.team-chat-rec-row,
+.team-chat-history-list li > div,
+.team-chat-source-list li {
+	min-width: 0;
+}
+
+.team-chat-source-list,
+.team-chat-history-list,
+.team-chat-steps {
+	display: grid;
+	gap: var(--s1);
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.team-chat-source-list li {
+	display: block;
+}
+
+.team-chat-requirements,
+.team-chat-requirement-editor,
+.team-chat-plan,
+.team-chat-step-editor,
+.team-chat-question-list {
+	display: grid;
+	gap: var(--s3);
+}
+
+.team-chat-requirement-editor,
+.team-chat-plan-detail {
+	min-width: 0;
+}
+
+.team-chat-req-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: var(--s2);
+}
+
+.team-chat-req-head h3 {
+	margin: 0;
+}
+
+.team-chat-status {
+	color: var(--muted);
+	font-size: var(--fs-xs);
+	white-space: nowrap;
+}
+
+.team-chat-section {
+	display: grid;
+	gap: var(--s2);
+	padding: var(--s3) 0;
+	border-bottom: 1px solid var(--line);
+}
+
+.team-chat-section h3 {
+	margin: 0;
+	font-size: var(--fs-md);
+}
+
+.team-chat-check {
+	display: flex;
+	align-items: center;
+	gap: var(--s2);
+	min-height: var(--row);
+}
+
+.team-chat-plan-list {
+	display: grid;
+	gap: var(--s1);
+}
+
+.team-chat-plan-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: var(--s2);
+	min-height: var(--row);
+	padding: var(--s2) var(--s3);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	background: transparent;
+	color: var(--text);
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+.team-chat-plan-row[aria-pressed="true"] {
+	background: var(--hover);
+}
+
+.team-chat-plan-row:active {
+	background: var(--hover);
+}
+
+.team-chat-steps > li {
+	display: grid;
+	gap: var(--s1);
+	padding: var(--s3) 0;
+	border-bottom: 1px solid var(--line);
+}
+
+.team-chat-steps p {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.team-chat-step-card {
+	display: grid;
+	gap: var(--s2);
+	padding: var(--s3) 0;
+	border-bottom: 1px solid var(--line);
+}
+
+.team-chat-plan-actions {
+	display: grid;
+	gap: var(--s2);
+}
+
+.team-chat-question {
+	display: grid;
+	gap: var(--s2);
+	margin: 0;
+	padding: var(--s3);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+}
+
+.team-chat-question label {
+	display: flex;
+	align-items: center;
+	gap: var(--s2);
+	min-height: var(--row);
+}
+
+.team-chat-rec-row {
+	flex-wrap: wrap;
+}
+
+.team-chat-rec-row > details {
+	flex-basis: 100%;
+}

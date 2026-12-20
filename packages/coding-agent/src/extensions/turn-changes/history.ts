@@ -325,7 +325,7 @@ export class TurnHistory {
 						excluded.test(part) ||
 						(isAbsolute(path) && part.toLowerCase() === ".pi"),
 				) ||
-			/^\.pi\/(?:agent|hf-sessions[^/]*|settings\.json)(?:\/|$)/i.test(path) ||
+			/^\.pi\/(?:agent|pi-agent|hf-sessions[^/]*|settings\.json)(?:\/|$)/i.test(path) ||
 			/^[/]{2}|[\x00-\x1f]/.test(path) ||
 			(process.platform === "win32" && target.slice(2).includes(":")) ||
 			(!isAbsolute(path) && !inside(root, target)) ||
@@ -428,7 +428,7 @@ export class TurnHistory {
 				if (
 					excluded.test(e.name) ||
 					path === this.dir ||
-					/^\.pi\/(?:agent|hf-sessions[^/]*|settings\.json)$/.test(keyOf(path))
+					/^\.pi\/(?:agent|pi-agent|hf-sessions[^/]*|settings\.json)$/.test(keyOf(path))
 				)
 					return false;
 				if (
