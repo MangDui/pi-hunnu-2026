@@ -913,7 +913,12 @@ export function invalidateAfter(
 				state.error = "文件已恢复，待验证";
 			}
 		}
-		if (store.current?.planId === plan.id) {
+		// A completed plan already released its slot. Restoring files must not select it again.
+		if (plan.status === "completed" && index < steps.length - 1) {
+			plan.status = "candidate";
+			plan.confirmedVersion = undefined;
+			plan.updatedAt = now();
+		} else if (store.current?.planId === plan.id) {
 			plan.status = "paused";
 			plan.confirmedVersion = undefined;
 			plan.currentStepId = undefined;
