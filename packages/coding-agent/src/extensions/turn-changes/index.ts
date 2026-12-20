@@ -16,7 +16,13 @@ function branch(ctx: ExtensionContext) {
 	};
 }
 
-async function confirmPlan(pi: ExtensionAPI, ctx: ExtensionContext, service: RestoreService, request: RestoreRequest) {
+async function confirmPlan(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	service: RestoreService,
+	request: RestoreRequest,
+	guard?: RestoreGuard,
+) {
 	const plan = await service.preview(branch(ctx), request);
 	if (!plan.steps.length) {
 		await ctx.ui.select("文件已是目标状态，无需恢复。", ["关闭"]);
@@ -53,9 +59,11 @@ async function confirmPlan(pi: ExtensionAPI, ctx: ExtensionContext, service: Res
 		))
 	)
 		return;
-	const result = await service.execute(branch(ctx), plan.planId, plan.confirmationToken, randomUUID(), () => {
-		if (!ctx.isIdle() || !ctx.isProjectTrusted()) throw new Error("任务正忙或项目不受信任");
-	});
+	const execute = () =>
+		service.execute(branch(ctx), plan.planId, plan.confirmationToken, randomUUID(), () => {
+			if (!ctx.isIdle() || !ctx.isProjectTrusted()) throw new Error("任务正忙或项目不受信任");
+		});
+	const result = await (guard ? guard(execute) : execute());
 	pi.events.emit("workspaceRestored", result);
 	pi.sendMessage(
 		{
@@ -310,4 +318,24 @@ export default function turnChanges(pi: ExtensionAPI) {
 			}
 		},
 	});
+}
+type RestoreGuard = (execute: () => ReturnType<RestoreService["execute"]>) => ReturnType<RestoreService["execute"]>;
+
+/** Open the exact reply's existing checkpoint without substituting a newer turn. */
+export async function reviewPlanStep(pi: ExtensionAPI, ctx: ExtensionContext, entry: string, guard: RestoreGuard) {
+	if (!ctx.isIdle() || !ctx.isProjectTrusted() || !branch(ctx).entries.includes(entry))
+		throw new Error("请在生成此恢复点的受信任空闲会话中操作");
+	const store = history(ctx);
+	const record = await store.load(entry);
+	if (!record) throw new Error("本步没有恢复点或已清理");
+	const restore = "预览恢复到此步骤";
+	const labels = record.files.map((f) => stripVTControlCharacters(f.path));
+	for (;;) {
+		const pick = await ctx.ui.select("查看步骤差异或恢复文件", [...labels, restore, "返回"]);
+		if (!pick || pick === "返回") return;
+		if (pick === restore)
+			return confirmPlan(pi, ctx, new RestoreService(store), { entry, scope: "workspace", fileIds: [] }, guard);
+		const file = record.files[labels.indexOf(pick)];
+		if (file) await ctx.ui.editor("文件差异", stripVTControlCharacters(await store.diff(entry, file.fileId)));
+	}
 }

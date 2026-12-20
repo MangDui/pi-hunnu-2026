@@ -6,6 +6,7 @@ import type { ImageContent, TextContent, ToolCall, ToolResultMessage } from "@ea
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { type CliSyncBinding, isCliSyncBinding, isCliSyncPage } from "../../apps/p2/plugins/cli-handoff/sync-wire.ts";
+import { bindPlans } from "../../apps/p2/plugins/plan/project-store.ts";
 import { ensureLocalP2 } from "../../apps/p2/src/runtime/cli-launch.ts";
 import { dataDirectory, localOwnerSignIn } from "../../apps/p2/src/runtime/local-owner.ts";
 import { requestOwnerLink } from "../../apps/p2/src/runtime/owner-link.ts";
@@ -156,6 +157,7 @@ export default function (pi: ExtensionAPI) {
 							? "p2 已创建会话，但未返回有效同步位置。请检查 p2 与 CLI 是否为同一版本。"
 							: `p2 导入失败（HTTP ${response.status}）`);
 					}
+					await bindPlans(ctx.cwd,source,link.session);
 					pi.appendEntry(syncEntry, link);
 					subscribe(link, ctx, signIn.cookie);
 					const tail = messages.at(-1);

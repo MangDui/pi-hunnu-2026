@@ -6,6 +6,7 @@ import {
 	getNavigation,
 	openPanel,
 	Sheet,
+	SidePanel,
 	Slots,
 	useCanWrite,
 	useComposerState,
@@ -21,6 +22,7 @@ import { TranscriptEntries } from "../chat/contract.ts";
 import { ChatMode, DEFAULT_AGENT_NAME, mentionToken } from "./contract.ts";
 import { DiscussionPanel } from "./discussion-panel.tsx";
 import { CHAT_ENTRY_DISPLAYS } from "./display.ts";
+import { PlanPanel } from "./plan-panel.tsx";
 import "./style.css";
 
 const PANEL = "team-chat";
@@ -121,6 +123,13 @@ function ChatModeChip() {
 			>
 				Chat
 			</button>
+			<button
+				type="button"
+				className="chip"
+				onClick={() => (route.panel === "plan" ? closePanel() : openPanel("plan"))}
+			>
+				Plan
+			</button>
 			{enabled && (
 				<>
 					<OpenDiscussion />
@@ -175,6 +184,20 @@ function DiscussionContent() {
 	const mode = useObject(ChatMode, session && open ? { session, conversation } : undefined);
 	const enabled = useReadable(mode?.enabled);
 	const name = useReadable(mode?.name) ?? DEFAULT_AGENT_NAME;
+	if (session && shown && panel === "plan")
+		return (
+			<SidePanel title="计划" className="team-chat" testId="plan-panel" onClose={closePanel}>
+				<div className="team-chat-scroll">
+					<PlanPanel
+						key={`${session}:${conversation}`}
+						session={session}
+						conversation={conversation}
+						canEdit
+						requirements={[]}
+					/>
+				</div>
+			</SidePanel>
+		);
 	return session && open && enabled ? (
 		<DiscussionPanel key={`${session}:${conversation}`} session={session} conversation={conversation} name={name} />
 	) : null;

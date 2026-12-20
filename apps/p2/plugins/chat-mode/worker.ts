@@ -37,7 +37,7 @@ import {
 	type ReplyTo,
 } from "./contract.ts";
 import { composeMention, digestFiles, quoteOf, readEnough, unmentioned } from "./digest.ts";
-import { serveDiscussion } from "./discussion-worker.ts";
+import { serveDiscussions } from "./discussion-worker.ts";
 
 /**
  * The switch and the agent's name, stored per agent (`agentConversation`: the main agent's on conversation 1, whichever
@@ -93,7 +93,7 @@ const Waiting = defineState("p2.chat-mode-setting.waiting", {
 });
 
 export default defineFacet((host) => {
-	serveDiscussion(host, (conversation, ctx, durable) => durable.snapshot(ChatModeDoc, conversation, ctx));
+	serveDiscussions(host, (conversation, ctx, durable) => durable.snapshot(ChatModeDoc, conversation, ctx));
 	host.serve(
 		ChatModeSetting,
 		({ conversation }, self) => {

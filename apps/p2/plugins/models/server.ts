@@ -1,7 +1,8 @@
 import { defineFacet, deriveTyped, followNative, forbidden, isOwner } from "@p2/app/v1";
 import { Server, serverOf } from "@p2/app/v1/server";
+import { addModelService } from "./add-service.ts";
 import { openResources, resourceState } from "./config.ts";
-import { ModelConfig, ModelResources, Models } from "./contract.ts";
+import { ModelConfig, ModelResources, ModelServices, Models } from "./contract.ts";
 import { resolveModelScope } from "./scope.ts";
 
 export default defineFacet((host) => {
@@ -40,6 +41,24 @@ export default defineFacet((host) => {
 				const cleaned = patterns.map((pattern) => pattern.trim()).filter(Boolean);
 				await opened.saveSettings(cleaned.length ? { ...settings, enabledModels: cleaned } : settings);
 				return null;
+			},
+			addModelService: async (input) => {
+				await addModelService(resources.value, input);
+				return null;
+			},
+		};
+	});
+
+	host.serve(ModelServices, (_params, principal, self) => {
+		if (!isOwner(principal)) throw forbidden("models are owner-only");
+		const config = self.get(ModelConfig, {});
+		return {
+			variant: "owner",
+			members: {
+				add: async (input, ctx) => {
+					await config.addModelService(input, ctx);
+					return { provider: input.providerId.trim(), modelId: input.modelId.trim() };
+				},
 			},
 		};
 	});

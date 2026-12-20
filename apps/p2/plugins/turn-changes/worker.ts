@@ -18,6 +18,7 @@ import {
 	mainConversation,
 	RestoreService,
 	TurnHistory,
+	withPlanRestore,
 	workerOf,
 } from "@p2/app/v1/worker";
 import { Recorded, TurnChanges } from "./contract.ts";
@@ -244,7 +245,13 @@ export default defineFacet((host) => {
 					previewDiff: async ({ planId, fileId }) => ({ patch: await restore().previewDiff(planId, fileId) }),
 					executeRestore: async ({ planId, confirmationToken, operationId }, ctx) => {
 						const current = await branch(ctx);
-						const result = await restore().execute(current, planId, confirmationToken, operationId);
+						const result = await withPlanRestore(
+							current.cwd,
+							session,
+							"web",
+							() => restore().execute(current, planId, confirmationToken, operationId),
+							conversation,
+						);
 						restored.set(result.operationId);
 						const text = `已恢复 ${result.count} 个文件 · 回复 ${result.entry}。请重新读取相关文件，旧工具输出可能已过期。`;
 						await current.handle.submit(
