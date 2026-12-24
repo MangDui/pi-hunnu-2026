@@ -13,6 +13,8 @@ import {
 	editPlan,
 	finishStep,
 	interruptStep,
+	invalidateAfter,
+	type ProjectStore,
 	pausePlan,
 	readProjectStore,
 	retryStep,
@@ -70,6 +72,47 @@ test("project plan store serializes competing confirmations and keeps one curren
 		confirmPlan(draft, loser, loser === "a" ? "session-a" : "session-b", 1, "auto"),
 	);
 	assert.equal((await readProjectStore(root)).current?.planId, loser);
+});
+
+test("restoring a completed plan reopens only affected work and requires explicit selection", () => {
+	const store: ProjectStore = { version: 1, plans: [], current: null };
+	const input = { sessionKey: "s", title: "Plan", author: "Owner", summary: "initial", steps };
+	const plan = createPlan(store, { ...input, id: "a" });
+	confirmPlan(store, "a", "s", 1, "auto");
+	for (const step of steps) {
+		const started = beginNextStep(store, "a", "s", { kind: "web", conversation: 1 });
+		assert.ok(started);
+		finishStep(store, {
+			planId: "a",
+			sessionKey: "s",
+			stepId: started.step.id,
+			attempt: started.attempt,
+			status: "done",
+			changedFiles: [step.id],
+			extraFiles: [],
+			replyEntryId: step.id,
+		});
+	}
+	invalidateAfter(store, "s", "web", "two", 1);
+	assert.equal(plan.status, "completed");
+	createPlan(store, { ...input, id: "b" });
+	confirmPlan(store, "b", "s", 1, "step");
+	pausePlan(store, "b", "s");
+	invalidateAfter(store, "s", "web", "one", 1);
+	assert.equal(plan.status, "candidate");
+	assert.equal(plan.confirmedVersion, undefined);
+	assert.equal(plan.execution.one?.status, "done");
+	assert.equal(plan.execution.two?.status, "pending");
+	assert.match(plan.execution.two?.error ?? "", /待验证/);
+	assert.equal(store.current?.planId, "b");
+	assert.throws(() => confirmPlan(store, "a", "s", 1, "step"), /完成或停止/);
+	stopPlan(store, "b", "s");
+	assert.throws(() => beginNextStep(store, "a", "s"), /只能执行当前计划/);
+	confirmPlan(store, "a", "s", 1, "step");
+	const resumed = beginNextStep(store, "a", "s");
+	assert.equal(resumed?.step.id, "two");
+	assert.equal(resumed?.attempt, 2);
+	assert.equal(plan.execution.two?.runs[0]?.replyEntryId, "two");
 });
 
 test("steps keep stable ids through edits; pause waits, skip is not success and retry is explicit", async (t) => {
