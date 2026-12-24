@@ -1,0 +1,48 @@
+import assert from "node:assert/strict";
+import { appendFile, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { beginNextStep, checkRevision, confirmPlan, createPlan, finishStep, readProjectStore, stopPlan, updateProjectStore } from "./apps/p2/plugins/plan/project-store.ts";
+
+const dir = await mkdtemp(join(tmpdir(), "pi08-"));
+execFileSync("git", ["init", "-q"], { cwd: dir });
+const file = join(dir, "demo.txt");
+await writeFile(file, "v0\n");
+await writeFile(join(dir,"keep.txt"),"keep");
+const update = fn => updateProjectStore(dir, fn);
+const confirm = id => update(s => confirmPlan(s, id, id, 1, "step"));
+await update(s => {
+  for (const id of ["A","B"]) {
+    const steps = [1,2].map(i => ({id:id+i,title:id+i,detail:"追加 "+id+i}));
+    createPlan(s,{id,sessionKey:id,title:id,author:"Owner",summary:"追加两行",steps});
+  }
+  return null;
+});
+const results = await Promise.allSettled([confirm("A"),confirm("B")]);
+assert.equal(results.filter(x => x.status === "fulfilled").length,1);
+const current = await readProjectStore(dir);
+const id = current.current.planId;
+const other = id === "A" ? "B" : "A";
+const revision = current.plans.find(p=>p.id===id).revision ?? 0;
+console.log("并发确认 A / B，当前计划",id,"另一计划",other,"保持候选");
+const start = () => update(s => {
+  checkRevision(s,id,id,revision);
+  return beginNextStep(s,id,id,{kind:id==="A"?"cli":"web",conversation:1});
+});
+const run = await start();
+await appendFile(file,run.step.id+"\n");
+await update(s=>finishStep(s,{planId:id,sessionKey:id,stepId:run.step.id,attempt:run.attempt,status:"done",changedFiles:["demo.txt"],extraFiles:[],replyEntryId:"one"}));
+assert.equal((await readProjectStore(dir)).plans.find(p=>p.id===id).status,"paused");
+await assert.rejects(confirm(other),/完成或停止/);
+console.log("1/2 暂停，项目仍由",id,"持有");
+await assert.rejects(start(),/进度已变化/);
+assert.equal(await readFile(file,"utf8"),"v0\n"+id+"1\n");
+console.log("以原 revision 重发，磁盘内容",JSON.stringify(await readFile(file,"utf8")));
+await update(s=>stopPlan(s,id,id));
+assert.equal((await readProjectStore(dir)).current,null);
+assert.equal(await readFile(file,"utf8"),"v0\n"+id+"1\n");
+await confirm(other);
+assert.equal((await readProjectStore(dir)).current.planId,other);
+assert.equal(await readFile(join(dir,"keep.txt"),"utf8"),"keep");
+console.log("停止后保留首行追加，显式确认后切换至",other,"，keep.txt = keep");

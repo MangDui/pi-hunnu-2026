@@ -1,0 +1,32 @@
+apps/p2
+✔ shares only chosen team messages, and stages a task without sending it (10515.1233ms)
+✔ starts p2 on demand and reuses the listening server (2523.6879ms)
+▶ two CLI handoffs with the same title keep web updates separate
+  ✔ both handoffs can be opened from the same browser sidebar (1699.0736ms)
+✔ two CLI handoffs with the same title keep web updates separate (4503.7928ms)
+▶ imports the CLI history and continues work in its directory
+  ✔ first browser sign-in returns to the imported chat (1738.2452ms)
+✔ imports the CLI history and continues work in its directory (4375.3775ms)
+✔ step mode waits at each boundary and rejects stale starts after reconnect (4092.6303ms)
+✔ project plan store serializes competing confirmations and keeps one current plan (111.7814ms)
+✔ restoring a completed plan reopens only affected work and requires explicit selection (0.7094ms)
+✔ steps keep stable ids through edits; pause waits, skip is not success and retry is explicit (61.2478ms)
+✔ a failed or interrupted run pauses for explicit retry and keeps earlier attempts (15.12ms)
+✔ binding keeps the current plan, rejects stale edits and drains a stopped step (48.6207ms)
+✔ discussion → requirement → candidate plan → confirm and execute → restore draft (8462.7976ms)
+✔ plan flow: confirm, pause to insert/reorder steps, reconfirm, auto execute and restore as draft (6364.4242ms)
+✔ confirmed requirements generate plans without repeating questions and only carry confirmed fields (3543.486ms)
+✔ 100 chat replies create no checkpoints (12562.3451ms)
+✔ review a write on the final answer in its conversation (4096.6463ms)
+✔ select only web-a.txt and verify the Version 3 to Version 2 restore (6880.4262ms)
+✔ review and roll back a long diff in the side panel and phone sheet (9620.2018ms)
+✔ stopping a script preserves changes already written and releases the workspace (6426.5512ms)
+ℹ tests 20
+ℹ suites 0
+ℹ pass 20
+
+packages/coding-agent
+Test Files  3 passed (3)
+      Tests  28 passed (28)
+   Start at  16:55:13
+   Duration  18.59s (transform 14.96s, setup 0ms, import 45.50s, tests 6.51s, environment 0ms)

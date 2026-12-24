@@ -1,0 +1,48 @@
+会话计数按每份记录中 (第二条提问, 第一条提问) 的出现次数排列。base 为原版，check 为小组版。
+base /fork   disk= v2 keep= keep sessions [(1, 1), (0, 1)]
+base quote   requests=0
+check /fork   disk= v2 keep= keep sessions [(1, 1), (0, 1)]
+check quote   requests=0
+read results 1
+read results 1
+same True
+
+原版请求中的聊天段
+<chat>
+Since you were last mentioned, people in this session talked to each other. They did not address you:
+Owner: 只支持账号密码
+Owner: 午餐时间再定
+Owner: 登录失败要有提示
+</chat>
+
+Owner mentioned you:
+@pi 请整理登录需求
+
+小组版讨论请求
+{
+  "discussionRequest": {
+    "question": "请整理登录需求",
+    "selected": [
+      {
+        "author": "Owner",
+        "kind": "person",
+        "text": "只支持账号密码"
+      },
+      {
+        "author": "Alice",
+        "kind": "person",
+        "text": "登录失败要有提示"
+      }
+    ],
+    "references": [],
+    "memory": [],
+    "projectRead": false
+  }
+}
+
+网页逐步执行、取消与确认恢复
+step 1 v1
+step 2 v2
+cancel v2
+restored v1
+candidate [ 'done', 'pending' ] [ '只支持账号密码', '午餐时间再定', '登录失败要有提示' ] keep keep
