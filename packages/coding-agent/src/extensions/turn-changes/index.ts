@@ -1,0 +1,253 @@
+import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { stripVTControlCharacters } from "node:util";
+import { getAgentDir } from "../../config.ts";
+import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import { TurnHistory } from "./history.ts";
+import { type RestoreRequest, RestoreService } from "./restore.ts";
+
+function branch(ctx: ExtensionContext) {
+	return {
+		cwd: ctx.cwd,
+		entries: ctx.sessionManager
+			.getBranch()
+			.filter((e) => e.type === "message" && e.message.role === "assistant")
+			.map((e) => e.id),
+	};
+}
+
+async function confirmPlan(pi: ExtensionAPI, ctx: ExtensionContext, service: RestoreService, request: RestoreRequest) {
+	const plan = await service.preview(branch(ctx), request);
+	if (!plan.steps.length) {
+		await ctx.ui.select("文件已是目标状态，无需恢复。", ["关闭"]);
+		return;
+	}
+	const labels = plan.steps.map((step, i) =>
+		stripVTControlCharacters(
+			`${i + 1}  ${step.action}  ${step.external ? "[外部] " : ""}${step.path}  ${step.conflict}`,
+		),
+	);
+	if (!plan.confirmationToken) {
+		await ctx.ui.select("存在冲突，未写入任何文件。", labels);
+		return;
+	}
+	const apply = `确认恢复这 ${labels.length} 个文件`;
+	for (;;) {
+		const selected = await ctx.ui.select("恢复预览 · 选择文件查看差异 · Esc 取消", [...labels, apply, "取消"]);
+		if (!selected || selected === "取消") return;
+		if (selected === apply) break;
+		const step = plan.steps[labels.indexOf(selected)];
+		if (!step) return;
+		await ctx.ui.editor(
+			"当前内容 → 恢复目标 · Esc 返回",
+			stripVTControlCharacters(await service.previewDiff(plan.planId, step.fileId)),
+		);
+	}
+	const external = plan.steps.filter((step) => step.external).map((step) => step.path);
+	if (
+		!(await ctx.ui.confirm(
+			"确认写入磁盘？",
+			stripVTControlCharacters(
+				`将修改 ${labels.length} 个文件，聊天记录保持不变。${external.length ? `\n包含外部文件 ${external.join("\n")}` : ""}`,
+			),
+		))
+	)
+		return;
+	const result = await service.execute(branch(ctx), plan.planId, plan.confirmationToken, randomUUID(), () => {
+		if (!ctx.isIdle() || !ctx.isProjectTrusted()) throw new Error("任务正忙或项目不受信任");
+	});
+	pi.events.emit("workspaceRestored", result);
+	pi.sendMessage(
+		{
+			customType: "workspace-restored",
+			display: true,
+			details: result,
+			content: `已恢复 ${result.count} 个文件 · 回复 ${result.entry} · ${new Date(result.time).toLocaleString()}。请重新读取相关文件，之前的工具输出可能已过期。`,
+		},
+		{ triggerTurn: false },
+	);
+}
+
+function history(ctx: ExtensionContext) {
+	return new TurnHistory(getAgentDir(), `cli:${ctx.sessionManager.getSessionId()}`);
+}
+
+async function showEmptyReview(ctx: ExtensionContext, message: string) {
+	const cwd = stripVTControlCharacters(ctx.cwd);
+	const title = `${message}\n当前工作目录：${cwd}\n外部文件仅记录工具明确指定且可识别的目标。`;
+	if (ctx.mode === "tui") await ctx.ui.select(title, ["关闭"]);
+	else ctx.ui.notify(title, "info");
+}
+
+export default function turnChanges(pi: ExtensionAPI) {
+	let pending: Awaited<ReturnType<TurnHistory["start"]>> | undefined;
+	let reason: string | undefined;
+	let active = false;
+	let lastEntry: string | undefined;
+	pi.on("session_shutdown", async () => {
+		await pending?.release();
+		pending = undefined;
+	});
+	pi.on("session_start", async () => {
+		await pending?.release();
+		pending = undefined;
+		active = false;
+		lastEntry = undefined;
+		reason = undefined;
+	});
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (active) return;
+		active = true;
+		reason = undefined;
+		lastEntry = undefined;
+		if (!ctx.sessionManager.getSessionFile()) {
+			reason = "未启用会话持久化，未记录本次改动。";
+			return;
+		}
+		if (!ctx.isProjectTrusted()) {
+			reason = "请先信任该项目，再执行新任务以记录改动。";
+			return;
+		}
+		try {
+			pending = await new RestoreService(history(ctx)).start(
+				ctx.cwd,
+				event.messageType === "user" ? event.prompt : "",
+			);
+		} catch (error) {
+			reason = String(error);
+		}
+	});
+	pi.on("tool_call", async (event) => {
+		if (reason && /工作区正忙|未完成恢复|恢复中断/.test(reason)) return { block: true, reason };
+		await pending?.trackTool(event.toolName, event.input);
+	});
+	pi.on("turn_end", (event) => {
+		lastEntry = event.messageEntryId;
+	});
+	pi.on("agent_settled", async (event, ctx) => {
+		try {
+			if (!pending) return;
+			const answer = ctx.sessionManager
+				.getBranch()
+				.findLast((e) => e.type === "message" && e.message.role === "assistant" && e.id === lastEntry);
+			if (!answer || !ctx.sessionManager.getSessionFile()) {
+				await pending.release();
+				reason = "本次没有可持久化的回复，未保存改动。";
+				return;
+			}
+			const outcome = event.aborted
+				? "aborted"
+				: answer.type === "message" && answer.message.role === "assistant" && answer.message.stopReason === "error"
+					? "failed"
+					: "completed";
+			await history(ctx).finish(pending, answer.id, outcome);
+		} catch (error) {
+			reason = String(error);
+			ctx.ui.notify(`改动审阅失败 ${reason}`, "warning");
+		} finally {
+			active = false;
+			pending = undefined;
+		}
+	});
+	pi.registerCommand("restore-files", {
+		description: "恢复到当前分支某次回复后的文件状态",
+		handler: async (_, ctx) => {
+			if (active || !ctx.isIdle() || !ctx.hasUI || !ctx.isProjectTrusted())
+				return ctx.ui.notify("请在已信任项目的空闲交互界面使用。", "warning");
+			try {
+				const service = new RestoreService(history(ctx));
+				const records = await service.checkpoints(branch(ctx));
+				if (!records.length) {
+					await showEmptyReview(ctx, "当前分支没有完整历史快照，请先完成一次新任务。");
+					return;
+				}
+				const labels = records.map((r) =>
+					stripVTControlCharacters(
+						`${new Date(r.savedAt).toLocaleString()} · ${r.entry} · ${r.count} 个改动 · 跳过 ${r.skipped} · ${r.summary}`,
+					),
+				);
+				const choice = await ctx.ui.select("选择目标回复 · 按回复结束后的状态恢复", labels);
+				if (!choice) return;
+				const entry = records[labels.indexOf(choice)].entry;
+				const options = ["指定文件", "此后任务修改的项目文件", "全部受管理的项目文件"];
+				const selected = await ctx.ui.select("恢复范围 · 批量操作不包含外部文件", options);
+				if (!selected) return;
+				const scope = selected === options[0] ? "selected" : selected === options[1] ? "since" : "workspace";
+				const fileIds: string[] = [];
+				if (scope === "selected") {
+					const files = await service.candidates(branch(ctx), entry);
+					if (!files.length) return ctx.ui.notify("没有可选文件", "info");
+					const titles = files.map((f, i) =>
+						stripVTControlCharacters(`${i + 1}  ${isAbsolute(f.path) ? "[外部] " : ""}${f.path}`),
+					);
+					const title = await ctx.ui.select("选择要恢复的文件", titles);
+					if (!title) return;
+					fileIds.push(files[titles.indexOf(title)].fileId);
+				}
+				await confirmPlan(pi, ctx, service, { entry, scope, fileIds });
+			} catch (error) {
+				ctx.ui.notify(String(error), "error");
+			}
+		},
+	});
+	pi.registerCommand("turn-changes", {
+		description: "审阅当前分支最近一次任务的文件变化",
+		handler: async (_, ctx) => {
+			if (active || !ctx.isIdle()) {
+				ctx.ui.notify("任务仍在执行，结束后再查看。", "info");
+				return;
+			}
+			if (reason) {
+				ctx.ui.notify(reason, "warning");
+				return;
+			}
+			if (!ctx.hasUI || !ctx.isProjectTrusted()) {
+				ctx.ui.notify("请在已信任项目的交互界面使用。", "warning");
+				return;
+			}
+			const store = history(ctx);
+			const answer = ctx.sessionManager
+				.getBranch()
+				.findLast((e) => e.type === "message" && e.message.role === "assistant");
+			const review = answer && (await store.load(answer.id));
+			if (!review) {
+				await showEmptyReview(ctx, "当前回复没有改动记录。");
+				return;
+			}
+			const note = review.skipped.length ? `（跳过 ${review.skipped.length} 个不支持的文件或链接）` : "";
+			if (!review.files.length) {
+				await showEmptyReview(ctx, `本次任务在审阅范围内没有文件改动。${note}`);
+				return;
+			}
+			const labels = review.files.map((file, i) =>
+				[
+					i + 1,
+					{ added: "新增", modified: "修改", deleted: "删除" }[file.kind],
+					(isAbsolute(file.path) ? "[外部] " : "") + stripVTControlCharacters(file.path),
+					file.truncated ? "统计超限" : `+${file.additions} -${file.deletions}`,
+				].join("  "),
+			);
+			for (;;) {
+				const choice = await ctx.ui.select(`本次任务改动 ${labels.length} 个文件 ${note}`, labels);
+				if (!choice) return;
+				const file = review.files[labels.indexOf(choice)];
+				if (!file) return;
+				const patch = await store.diff(review.endEntryId, file.fileId);
+				await ctx.ui.editor("差异预览 · Esc 选择回退或返回 · 编辑不会写回文件", stripVTControlCharacters(patch));
+				const action = await ctx.ui.select(stripVTControlCharacters(file.path), ["返回列表", "回退此文件"]);
+				if (action === "回退此文件") {
+					try {
+						await confirmPlan(pi, ctx, new RestoreService(store), {
+							entry: review.endEntryId,
+							scope: "rollback",
+							fileIds: [file.fileId],
+						});
+					} catch (error) {
+						ctx.ui.notify(String(error), "error");
+					}
+					return;
+				}
+			}
+		},
+	});
+}

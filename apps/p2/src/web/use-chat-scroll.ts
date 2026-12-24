@@ -380,16 +380,28 @@ export class TranscriptScroll {
 	dockRef = (docked: HTMLDivElement | null) => {
 		const element = this.#scroller;
 		if (!docked || !element) return;
-		const observer = new ResizeObserver(() => {
-			element.style.paddingBottom = `${docked.offsetHeight}px`;
-			docked.style.right = `${Math.max(element.offsetWidth - element.clientWidth, 4)}px`;
+		let frame: number | undefined;
+		const fit = () => {
+			frame = undefined;
+			const bottom = `${docked.offsetHeight}px`;
+			const right = `${Math.max(element.offsetWidth - element.clientWidth, 4)}px`;
+			if (element.style.paddingBottom === bottom && docked.style.right === right) return;
+			element.style.paddingBottom = bottom;
+			docked.style.right = right;
 			// The room is below the rows: a taller composer (a second line, a queued chip) moves nothing the reader
 			// sees, and a transcript following the answer stays at its end.
 			this.#sync();
+		};
+		// Both writes can resize an observed box. Coalesce them outside the delivery cycle.
+		const observer = new ResizeObserver(() => {
+			frame ??= requestAnimationFrame(fit);
 		});
 		observer.observe(element);
 		observer.observe(docked);
-		return () => observer.disconnect();
+		return () => {
+			observer.disconnect();
+			if (frame !== undefined) cancelAnimationFrame(frame);
+		};
 	};
 
 	/** The reader scrolls up or touches the transcript: stop following the answer. */

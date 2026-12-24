@@ -19,6 +19,7 @@ import {
 	whenLive,
 } from "@p2/app/v1";
 import {
+	AnswerFooter,
 	BranchFrom,
 	buildTranscript,
 	ChevronIcon,
@@ -137,6 +138,7 @@ import { SessionMetrics, SessionStatus, WorkerControl } from "../status/contract
 import { type Child, conversationLocation, SubagentControl, Subagents } from "../subagents/contract.ts";
 import { openMain } from "../subagents/contract.web.ts";
 import { SessionTree } from "../tree/contract.ts";
+import { Review } from "../turn-changes/review.tsx";
 import { MODEL_COMMANDS, MODEL_PAGES } from "./commands.tsx";
 import { Chat, ChatCosts, conversationTargetId, TranscriptEntries } from "./contract.ts";
 import { DraftEditor } from "./draft-editor.tsx";
@@ -314,19 +316,18 @@ function useDetail(resources: ResourceSnapshot | undefined): Detail | undefined 
 function ModelControl({ resources, choice }: { resources: ResourceSnapshot | undefined; choice?: ModelChoice }) {
 	const name = choice ? modelName(resources, choice.model) : "Choose model";
 	const level = choice && choice.thinkingLevel !== "off" ? choice.thinkingLevel : undefined;
+	// Keep one text child so translation tools wrapping a label cannot detach React's level node.
+	const label = level ? `${name} · ${level}` : name;
 	return (
 		<button
 			type="button"
 			className="model-control footer-action"
 			aria-label="Model and thinking"
-			title={`${name}${level ? ` · ${level}` : ""}`}
+			title={label}
 			onClick={() => openLayer({ kind: "sheet", name: "model" })}
 			disabled={!resources}
 		>
-			<span>
-				{name}
-				{level && ` · ${level}`}
-			</span>
+			<span translate="no">{label}</span>
 		</button>
 	);
 }
@@ -823,6 +824,17 @@ function viewTarget(
 }
 
 function SessionChat({ sessionId, conversationId }: { sessionId: string; conversationId: number }) {
+	const review = useCallback(
+		(entry: number) => (
+			<Review
+				key={`${sessionId}:${conversationId}:${entry}`}
+				session={sessionId}
+				conversation={conversationId}
+				entry={entry}
+			/>
+		),
+		[sessionId, conversationId],
+	);
 	const nav = useNavigation();
 	const openConversation = useCallback(
 		(conversation: number) => {
@@ -1631,47 +1643,49 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 						</div>
 					) : shown ? (
 						shown.items.length && rows ? (
-							<SessionId.Provider value={sessionId}>
-								<WorkingDirectory.Provider value={viewCwd}>
-									<ToolActivityContext.Provider value={tools}>
-										<OpenConversation.Provider value={openConversation}>
-											<OneShotAgents.Provider value={oneShots}>
-												<OpenWorkspaceFile.Provider value={canWrite ? openWorkspaceFile : undefined}>
-													<OpenTerminal.Provider value={owner ? openTerminal : undefined}>
-														<ReplyTo.Provider value={participant && canReply ? startReply : undefined}>
-															<BranchFrom.Provider value={branching}>
-																<RevealEntry.Provider value={reveal}>
-																	<FillGap.Provider value={fillGap}>
-																		<Messages
-																			transcript={shown}
-																			rows={rows}
-																			list={follow.list}
-																			range={follow.range}
-																			stopped={
-																				stopped?.sessionId === sessionId &&
-																				stopped?.conversationId === conversationId &&
-																				!view?.entries.some((entry) =>
-																					entry.model?.some(
-																						(message) =>
-																							message.role === "assistant" &&
-																							message.stopReason === "aborted",
-																					),
-																				)
-																			}
-																			earlier={earlier}
-																			onEarlier={() => void loadEarlier()}
-																		/>
-																	</FillGap.Provider>
-																</RevealEntry.Provider>
-															</BranchFrom.Provider>
-														</ReplyTo.Provider>
-													</OpenTerminal.Provider>
-												</OpenWorkspaceFile.Provider>
-											</OneShotAgents.Provider>
-										</OpenConversation.Provider>
-									</ToolActivityContext.Provider>
-								</WorkingDirectory.Provider>
-							</SessionId.Provider>
+							<AnswerFooter.Provider value={owner ? review : undefined}>
+								<SessionId.Provider value={sessionId}>
+									<WorkingDirectory.Provider value={viewCwd}>
+										<ToolActivityContext.Provider value={tools}>
+											<OpenConversation.Provider value={openConversation}>
+												<OneShotAgents.Provider value={oneShots}>
+													<OpenWorkspaceFile.Provider value={canWrite ? openWorkspaceFile : undefined}>
+														<OpenTerminal.Provider value={owner ? openTerminal : undefined}>
+															<ReplyTo.Provider value={participant && canReply ? startReply : undefined}>
+																<BranchFrom.Provider value={branching}>
+																	<RevealEntry.Provider value={reveal}>
+																		<FillGap.Provider value={fillGap}>
+																			<Messages
+																				transcript={shown}
+																				rows={rows}
+																				list={follow.list}
+																				range={follow.range}
+																				stopped={
+																					stopped?.sessionId === sessionId &&
+																					stopped?.conversationId === conversationId &&
+																					!view?.entries.some((entry) =>
+																						entry.model?.some(
+																							(message) =>
+																								message.role === "assistant" &&
+																								message.stopReason === "aborted",
+																						),
+																					)
+																				}
+																				earlier={earlier}
+																				onEarlier={() => void loadEarlier()}
+																			/>
+																		</FillGap.Provider>
+																	</RevealEntry.Provider>
+																</BranchFrom.Provider>
+															</ReplyTo.Provider>
+														</OpenTerminal.Provider>
+													</OpenWorkspaceFile.Provider>
+												</OneShotAgents.Provider>
+											</OpenConversation.Provider>
+										</ToolActivityContext.Provider>
+									</WorkingDirectory.Provider>
+								</SessionId.Provider>
+							</AnswerFooter.Provider>
 						) : (
 							<div className="hero small-hero">
 								<p className="muted">Send a message to start.</p>

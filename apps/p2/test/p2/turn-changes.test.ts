@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { LiveState } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@p2/app/v1";
+import { Chat } from "../../plugins/chat/contract.ts";
+import { Sessions } from "../../plugins/sessions/contract.ts";
+import { TurnChanges } from "../../plugins/turn-changes/contract.ts";
+import { Browser, browserTests } from "./browser.ts";
+import { holdIn, startFixture, until } from "./helpers.ts";
+
+test("review a write on the final answer in its conversation", async () => {
+	const fixture = await startFixture();
+	try {
+		const owner = fixture.browser();
+		const cwd = join(fixture.workspace, "project");
+		await mkdir(cwd);
+		const outside = join(await realpath(fixture.workspace), "external.txt");
+		await writeFile(outside, "previous");
+		const { id: session } = await (await holdIn(owner, Sessions, {}, "owner")).create({ cwd }, BACKGROUND_CONTEXT);
+		const params = { session, conversation: 1 };
+		const chat = await holdIn(owner, Chat, params, "participant");
+		const review = await holdIn(owner, TurnChanges, params, "owner");
+		await chat.send({ text: 'write {"path":"demo.txt","content":"hello"}', requestId: "edit" }, BACKGROUND_CONTEXT);
+		const signal = await until(review.last, (value) => !!value, 30000);
+		const entry = Number(signal?.split(":")[1]);
+		const data = await review.list({ entry }, BACKGROUND_CONTEXT);
+		assert.equal(data.available, true);
+		await until(chat.view, (view) => !!view && !(view.docs["pi.live"] as LiveState | undefined)?.run, 10000);
+		const checkpoints = await review.listCheckpoints(BACKGROUND_CONTEXT);
+		assert.equal(checkpoints[0]?.checkpointId, data.checkpointId);
+		const file = data.files.find((f) => f.path === "demo.txt");
+		assert.ok(file);
+		assert.equal(file.kind, "added");
+		assert.match((await review.diff({ entry, fileId: file.fileId }, BACKGROUND_CONTEXT)).patch, /\+hello/);
+		assert.equal((await review.list({ entry: entry + 1 }, BACKGROUND_CONTEXT)).available, false);
+		await chat.send(
+			{ text: `write ${JSON.stringify({ path: outside, content: "updated" })}`, requestId: "outside" },
+			BACKGROUND_CONTEXT,
+		);
+		const next = await until(review.last, (value) => !!value && value !== signal, 30000);
+		const id = Number(next?.split(":")[1]);
+		const result = await review.list({ entry: id }, BACKGROUND_CONTEXT);
+		assert.equal(result.files[0]?.path, outside.replaceAll("\\", "/"));
+		assert.equal(result.files[0]?.kind, "modified");
+		assert.match(
+			(await review.diff({ entry: id, fileId: result.files[0].fileId }, BACKGROUND_CONTEXT)).patch,
+			/-previous/,
+		);
+		const plan = await review.previewFileRollback({ entry: id, fileId: result.files[0].fileId }, BACKGROUND_CONTEXT);
+		assert.ok(plan.confirmationToken);
+		assert.ok(plan.steps[0].external);
+		await review.executeRestore(
+			{ planId: plan.planId, operationId: plan.planId, confirmationToken: plan.confirmationToken },
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(await readFile(outside, "utf8"), "previous");
+		await chat.send({ text: 'write {"path":"demo.txt","content":"later"}', requestId: "third" }, BACKGROUND_CONTEXT);
+		await until(review.last, (value) => !!value && value !== next, 30000);
+		const restore = await review.previewReplyRestore({ entry, scope: "since", fileIds: [] }, BACKGROUND_CONTEXT);
+		assert.equal(restore.steps.length, 1);
+		assert.equal(restore.steps[0].path, "demo.txt");
+		await review.executeRestore(
+			{ planId: restore.planId, confirmationToken: restore.confirmationToken, operationId: restore.planId },
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(await readFile(join(cwd, "demo.txt"), "utf8"), "hello");
+	} finally {
+		await fixture.close();
+	}
+});
+
+test("select only web-a.txt and verify the Version 3 to Version 2 restore", { skip: !browserTests }, async () => {
+	const fixture = await startFixture({ web: true });
+	let browser: Browser | undefined;
+	try {
+		const owner = fixture.browser();
+		const cwd = join(fixture.workspace, "versions");
+		await mkdir(cwd);
+		await writeFile(join(cwd, "a.txt"), "unchanged");
+		const { id: session } = await (await holdIn(owner, Sessions, {}, "owner")).create({ cwd }, BACKGROUND_CONTEXT);
+		const params = { session, conversation: 1 };
+		const chat = await holdIn(owner, Chat, params, "participant");
+		const review = await holdIn(owner, TurnChanges, params, "owner");
+		let last: string | undefined;
+		for (const n of [1, 2, 3]) {
+			await chat.send(
+				{ text: `write {"path":"web-a.txt","content":"Version ${n}"}`, requestId: `version-${n}` },
+				BACKGROUND_CONTEXT,
+			);
+			last = await until(review.last, (v) => !!v && v !== last, 30000);
+			await until(chat.view, (v) => !!v && !(v.docs["pi.live"] as LiveState | undefined)?.run, 10000);
+		}
+		browser = await Browser.start();
+		const tab = browser;
+		await tab.metrics(1280, 1000);
+		await tab.signIn(fixture.owner);
+		await tab.open(`http://127.0.0.1:${fixture.server.port}/s/${session}`);
+		await tab.wait("document.querySelectorAll('.turn-review').length===3");
+		await tab.evaluate("document.querySelectorAll('.turn-review')[1].id='second'");
+		const click = async (selector: string) => {
+			const target = `#second ${selector}`;
+			await tab.wait(`document.querySelector('${target}')`);
+			await tab.evaluate(`document.querySelector('${target}').scrollIntoView({block:'center'})`);
+			await tab.click(target);
+		};
+		await click("[data-testid=restore-history]");
+		await click("[data-testid=choose-files]");
+		await tab.wait("document.querySelector('#second .tr-options label')?.textContent.includes('web-a.txt')");
+		await click("[data-status=same] input");
+		await click("[data-testid=preview-selected]");
+		await tab.wait("document.querySelector('#second [data-testid=apply-restore]')?.disabled");
+		await tab.wait("document.querySelector('#second .tr-same')?.textContent.includes('a.txt')");
+		await click("[data-status=same] input");
+		assert.equal(await tab.evaluate("!!document.querySelector('#second .tr-plan')"), false);
+		await click("[data-status=different] input");
+		await click("[data-testid=preview-selected]");
+		await tab.wait("document.querySelector('#second .tr-compare')?.textContent.includes('Version 3')");
+		await tab.wait("document.querySelector('#second .tr-compare')?.textContent.includes('Version 2')");
+		assert.equal(await readFile(join(cwd, "web-a.txt"), "utf8"), "Version 3");
+		await click("[data-testid=apply-restore]");
+		await tab.wait("document.querySelector('#second .tr-receipt')?.textContent.includes('Version 2')");
+		assert.equal(await readFile(join(cwd, "web-a.txt"), "utf8"), "Version 2");
+		assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "unchanged");
+	} finally {
+		await browser?.close();
+		await fixture.close();
+	}
+});
+
+test("expand a diff below the answer and reopen after refresh", { skip: !browserTests }, async () => {
+	const fixture = await startFixture({ web: true });
+	let browser: Browser | undefined;
+	try {
+		const owner = fixture.browser();
+		const project = join(fixture.workspace, "browser-project");
+		await mkdir(project);
+		const { id: session } = await (await holdIn(owner, Sessions, {}, "owner")).create(
+			{ cwd: project },
+			BACKGROUND_CONTEXT,
+		);
+		const chat = await holdIn(owner, Chat, { session, conversation: 1 }, "participant");
+		browser = await Browser.start();
+		await browser.metrics(1280, 900);
+		await browser.signIn(fixture.owner);
+		const url = `http://127.0.0.1:${fixture.server.port}/s/${session}`;
+		await browser.open(url);
+		await browser.wait("document.querySelector('.session-stats')");
+		await chat.send(
+			{ text: 'write {"path":"../demo.txt","content":"hello"}', requestId: "edit" },
+			BACKGROUND_CONTEXT,
+		);
+		const row = "[data-testid=turn-changes] summary";
+		const tab = browser;
+		const click = async (selector: string) => {
+			await tab.wait(`document.querySelector('${selector}')`);
+			await tab.evaluate(`document.querySelector('${selector}').scrollIntoView({block:"center"})`);
+			await tab.click(selector);
+		};
+		await browser.wait(`document.querySelector('${row}')?.textContent.includes('[外部]')`);
+		await browser.wait(`document.querySelector('${row}')?.textContent.includes('demo.txt')`);
+		await browser.wait("document.querySelector('.tr-header .tr-stats')?.textContent === '+1−0'");
+		await click(".tr-header");
+		await browser.wait("document.querySelector('.tr-file')?.getClientRects().length === 0");
+		await click(".tr-header");
+		await browser.click(row);
+		await browser.wait("document.querySelector('[data-testid=turn-changes] pre')?.textContent.includes('+hello')");
+		await browser.click("[data-testid=rollback-file]");
+		await browser.wait("document.querySelector('[data-testid=apply-restore]')");
+		await browser.click("[data-testid=cancel-restore]");
+		assert.equal(await readFile(join(fixture.workspace, "demo.txt"), "utf8"), "hello");
+		await browser.click("[data-testid=rollback-file]");
+		await browser.wait("document.querySelector('[data-testid=apply-restore]')");
+		await click("[data-testid=apply-restore]");
+		await browser.wait("document.querySelector('[data-testid=turn-changes]')?.textContent.includes('已恢复 1')");
+		await assert.rejects(readFile(join(fixture.workspace, "demo.txt")), { code: "ENOENT" });
+		await click("[data-testid=restore-history]");
+		await click("[data-testid=restore-all]");
+		await browser.wait("document.querySelector('[data-testid=restore-plan]')?.textContent.includes('无需恢复')");
+		await click("[data-testid=choose-files]");
+		const checkbox = "[data-testid=turn-changes] input[type=checkbox]";
+		await browser.wait(`document.querySelector('${checkbox}')`);
+		await click(checkbox);
+		await click("[data-testid=preview-selected]");
+		await browser.wait("document.querySelector('[data-testid=restore-plan]')?.textContent.includes('重建')");
+		await click("[data-testid=restore-plan] summary");
+		await browser.wait("document.querySelector('[data-testid=restore-plan] pre')?.textContent.includes('+hello')");
+		await click("[data-testid=apply-restore]");
+		await browser.wait(
+			"document.querySelector('[data-testid=turn-changes] output')?.textContent.includes('已恢复 1')",
+		);
+		assert.equal(await readFile(join(fixture.workspace, "demo.txt"), "utf8"), "hello");
+		await browser.metrics(390, 844);
+		await browser.open(url);
+		await browser.wait(`document.querySelector('${row}')?.textContent.includes('demo.txt')`);
+		await browser.wait("document.querySelector('[data-testid=turn-changes]')?.textContent.includes('最近恢复')");
+		assert.equal(
+			await browser.evaluate(
+				"document.querySelector('.turn-review').scrollWidth <= document.querySelector('.turn-review').clientWidth",
+			),
+			true,
+		);
+		await click("[data-testid=restore-history]");
+		await click("[data-testid=restore-all]");
+		await browser.wait("document.querySelector('[data-testid=restore-plan]')?.textContent.includes('无需恢复')");
+		await click("[data-testid=cancel-restore]");
+	} finally {
+		await browser?.close();
+		await fixture.close();
+	}
+});
