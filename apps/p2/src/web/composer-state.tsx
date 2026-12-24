@@ -46,6 +46,8 @@ export type ReplyTarget = { entryId: number; name: string };
 type State = {
 	draft: string;
 	setDraft: Dispatch<SetStateAction<string>>;
+	/** Appends a discussion excerpt to a draft that belongs only to this conversation. */
+	stageDraft: (text: string) => void;
 	files: PickedFile[];
 	setFiles: Dispatch<SetStateAction<PickedFile[]>>;
 	error: string | undefined;
@@ -77,7 +79,36 @@ type State = {
 const Context = createContext<State | undefined>(undefined);
 export function ComposerState({ children }: { children: ReactNode }) {
 	const route = useRoute();
-	const [draft, setDraft] = useState("");
+	const key = conversationKey(route);
+	const [drafts, setDrafts] = useState<{ shared: string; scoped: Record<string, string> }>({
+		shared: "",
+		scoped: {},
+	});
+	const scoped = Object.hasOwn(drafts.scoped, key);
+	const draft = scoped ? drafts.scoped[key] : drafts.shared;
+	const setDraft = useCallback<Dispatch<SetStateAction<string>>>(
+		(update) => {
+			setDrafts((current) => {
+				const own = Object.hasOwn(current.scoped, key);
+				const value = own ? current.scoped[key] : current.shared;
+				const next = typeof update === "function" ? update(value) : update;
+				if (next === value) return current;
+				if (!own) return { ...current, shared: next };
+				// Keep the scope even while empty: the outbox may still return the excerpt after a refused send.
+				return { ...current, scoped: { ...current.scoped, [key]: next } };
+			});
+		},
+		[key],
+	);
+	const stageDraft = (text: string) => {
+		setDrafts((current) => {
+			const base = current.scoped[key] ?? current.shared;
+			return {
+				shared: Object.hasOwn(current.scoped, key) ? current.shared : "",
+				scoped: { ...current.scoped, [key]: [base, text].filter(Boolean).join("\n\n") },
+			};
+		});
+	};
 	const [files, setFiles] = useState<PickedFile[]>([]);
 	const [error, setError] = useState<string>();
 	const fail = useCallback((failure: unknown) => setError(errorText(failure)), []);
@@ -97,7 +128,6 @@ export function ComposerState({ children }: { children: ReactNode }) {
 	);
 	// Whether the person's last press was a touch, for the opens that focus a composer.
 	useEffect(() => composerFocus.listen(), [composerFocus]);
-	const key = conversationKey(route);
 	// A reply target is an entry of one conversation: switching conversations drops it.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: runs when the conversation changes.
 	useEffect(() => setReplyTo(undefined), [key]);
@@ -107,20 +137,30 @@ export function ComposerState({ children }: { children: ReactNode }) {
 	useEffect(() => {
 		try {
 			const saved: unknown = JSON.parse(sessionStorage.getItem("p2-draft") ?? "null");
-			if (saved && typeof saved === "object" && "key" in saved && "text" in saved && saved.key === key)
+			if (saved && typeof saved === "object" && "key" in saved && "text" in saved && saved.key === key) {
 				// Its files went with the page: references to them keep only their names.
-				setDraft((current) => current || renameReferences(String(saved.text), () => undefined));
+				const text = renameReferences(String(saved.text), () => undefined);
+				if ("scoped" in saved && saved.scoped === true) {
+					setDrafts((current) =>
+						Object.hasOwn(current.scoped, key)
+							? current
+							: { ...current, scoped: { ...current.scoped, [key]: text } },
+					);
+				} else {
+					setDraft((current) => current || text);
+				}
+			}
 		} catch {}
-	}, [key]);
+	}, [key, setDraft]);
 	const saved = useRef("");
 	useEffect(() => {
 		if (draft === saved.current) return;
 		saved.current = draft;
 		try {
-			if (draft) sessionStorage.setItem("p2-draft", JSON.stringify({ key, text: draft }));
+			if (draft) sessionStorage.setItem("p2-draft", JSON.stringify({ key, text: draft, scoped }));
 			else sessionStorage.removeItem("p2-draft");
 		} catch {}
-	}, [draft, key]);
+	}, [draft, key, scoped]);
 	const addFiles = (chosen: File[], at?: { readonly x: number; readonly y: number }) => {
 		const large = chosen.find((file) => file.size > 25 * 1024 * 1024);
 		if (large) setError(`${large.name} is larger than 25 MB`);
@@ -142,6 +182,7 @@ export function ComposerState({ children }: { children: ReactNode }) {
 			value={{
 				draft,
 				setDraft,
+				stageDraft,
 				files,
 				setFiles,
 				error,

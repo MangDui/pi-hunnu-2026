@@ -499,14 +499,20 @@ export default defineFacet((host) => {
 						const { restored, skipped } = await chat.dequeueOwn({ authorId }, ctx);
 						return { restored: restored.map((item) => item.text), skipped };
 					}),
-				send: ({ attachments, ...input }, ctx) =>
+				send: ({ attachments, target, ...input }, ctx) =>
 					call(async () => {
 						// As Pi Mobile: a message has text or attachments.
 						if (!input.text.trim() && !attachments?.length) throw new Error("Invalid content");
 						await writable(ctx);
 						for (const route of routers.value.values()) {
 							const routed = await route(
-								{ ...input, conversation, author: author(), attachments: attachments ?? [] },
+								{
+									...input,
+									conversation,
+									author: author(),
+									attachments: attachments ?? [],
+									...(target ? { target } : {}),
+								},
 								ctx,
 							);
 							if (routed) return routed;
@@ -560,7 +566,7 @@ export default defineFacet((host) => {
 		const chat = self.get(Conversation, { conversation });
 		return { variant: "viewer", members: { costs: (ctx) => chat.costs(ctx) } };
 	});
-	host.serve(Chat, chatFactory);
+	host.serve(Chat, chatFactory, { accepts: { 6: { methods: { send: { args: (input) => input } } } } });
 	host.serve(ChatImages, ({ conversation }, principal, self) => {
 		if (principal.kind !== "server") throw forbidden("server only");
 		const chat = self.get(Conversation, { conversation });

@@ -20,6 +20,7 @@ import {
 	type Snapshot,
 	type StoredReview,
 	type TurnHistory,
+	WorkspaceBlocked,
 	workspaceLock,
 } from "./history.ts";
 
@@ -126,6 +127,34 @@ export class RestoreService {
 	}
 	start(cwd: string, summary = "") {
 		return this.store.start(cwd, summary, (root) => this.recover(root));
+	}
+	/** One shared initialization per reply, including when the first tool calls race. */
+	track(cwd: string, summary: string) {
+		let pending: ReturnType<RestoreService["start"]> | undefined;
+		return {
+			get started() {
+				return pending !== undefined;
+			},
+			beforeTool: async (name: string, input: Record<string, unknown>) => {
+				pending ??= this.start(cwd, summary);
+				try {
+					await (await pending).trackTool(name, input);
+				} catch (error) {
+					// Other capture failures are reported by finish, including when the tool was cancelled.
+					if (error instanceof WorkspaceBlocked) return error.message;
+				}
+				return undefined;
+			},
+			finish: async (entry: string | undefined, outcome: string) => {
+				if (pending) return this.store.finish(await pending, entry, outcome);
+				return undefined;
+			},
+			release: async () => {
+				// start releases its own lease on failure; only successful starts need cleanup.
+				const run = await pending?.catch(() => undefined);
+				await run?.release();
+			},
+		};
 	}
 	async candidates(branch: Branch, entry: string) {
 		const root = await realpath(branch.cwd);
@@ -252,6 +281,7 @@ export class RestoreService {
 				branch.entries,
 				source.taskId,
 				source.checkpointId,
+				records.map((record) => record.taskId),
 				latest,
 				head?.result.operationId,
 				steps,
@@ -366,6 +396,7 @@ export class RestoreService {
 		if (!/^[a-zA-Z0-9_-]{1,100}$/.test(operationId)) throw new Error("无效操作编号");
 		const root = await realpath(branch.cwd);
 		const release = await workspaceLock(root);
+		let releaseContents: (() => Promise<void>) | undefined;
 		try {
 			await this.recover(root);
 			const paths = this.paths(root);
@@ -381,6 +412,7 @@ export class RestoreService {
 			this.plans.delete(planId);
 			const { revision, overrides, target } = await this.build(branch, root, plan.request);
 			if (revision !== plan.revision) throw new Error("文件或分支已变化，请重新预览");
+			releaseContents = await this.store.lockContents();
 			const result: RestoreResult = {
 				operationId,
 				entry: plan.request.entry,
@@ -432,7 +464,11 @@ export class RestoreService {
 			await rm(paths.progress, { force: true });
 			return result;
 		} finally {
-			await release();
+			try {
+				await releaseContents?.();
+			} finally {
+				await release();
+			}
 		}
 	}
 }

@@ -1279,6 +1279,7 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 				const { submissionId } = await current.send(
 					{
 						text,
+						target: "agent",
 						requestId: message.id,
 						whenBusy: message.whenBusy,
 						...(ids.length ? { attachments: ids } : {}),
@@ -1986,6 +1987,7 @@ function Main() {
 					// Home: what a plugin shows there (the Familiar opens its session), else the new-session screen.
 					<Slot name="home" fallback={<NewSession />} />
 				)}
+				{conversation && !ended && <SlotList prefix="chat-panel" />}
 				{/* The transcript of the screen above goes into the view (`useChatScreen`), the dock floats over its bottom. */}
 				<div className="chat">
 					<div className="chat-view" ref={setView} />

@@ -47,6 +47,8 @@ export type ChatItem =
 			working: boolean;
 			/** The responses whose calls it shows, for a search hit on one of them. */
 			entryIds?: number[];
+			/** A stopped turn can end at a tool call without a separate answer row. */
+			footerEntryId?: number;
 			/** When the run began (the response with its first call) and, once done, ended, in ms. */
 			startedAt?: number;
 			endedAt?: number;
@@ -251,10 +253,15 @@ function runItems(
 	const final = parts.at(-1);
 	const notice =
 		response && ["error", "aborted", "length"].includes(response.message.stopReason) && !response.streaming;
+	const footer =
+		!working && !answer && !notice && response?.entryId !== undefined
+			? parts.findLast((part) => part.type === "calls")
+			: undefined;
 	const items: ChatItem[] = parts.map((part) =>
 		part.type === "calls"
 			? {
 					...activityOf(part, responses, working && !answer && part === final),
+					...(part === footer && response?.entryId !== undefined ? { footerEntryId: response.entryId } : {}),
 					...(part.entries ? { entries: part.entries } : {}),
 					...(detail === 4 ? { rows: true as const } : {}),
 				}

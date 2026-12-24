@@ -69,13 +69,47 @@ export const ModelSummarySchema = obj({
  * configuration (provider login), is `ModelResources`.
  */
 export const ModelConfig = local("p2.model-config", {
-	version: 2,
+	version: 3,
 	params: {},
 	members: {
 		summary: ModelSummarySchema,
 		snapshot: unsafe<ResourceSnapshot>(unknown()),
 		setDefault: method(ModelChoiceSchema),
 		setEnabledModels: method(obj({ patterns: EnabledModelsSchema })),
+		addModelService: method(
+			obj({
+				providerId: str({ minLength: 2, maxLength: 40 }),
+				displayName: str({ minLength: 1, maxLength: 80 }),
+				baseUrl: str({ minLength: 1, maxLength: 500 }),
+				apiKey: str({ minLength: 1, maxLength: 500 }),
+				modelId: str({ minLength: 1, maxLength: 200 }),
+				modelName: opt(str({ maxLength: 200 })),
+			}),
+		),
+	},
+});
+
+/** Owner-only setup of another provider or an independent API key (stored in auth.json, never returned). */
+export const ModelServices = remote("p2.model-services", {
+	version: 1,
+	params: {},
+	hostAddress: serverHost,
+	variants: {
+		owner: {
+			methods: {
+				add: method(
+					obj({
+						providerId: str({ minLength: 2, maxLength: 40 }),
+						displayName: str({ minLength: 1, maxLength: 80 }),
+						baseUrl: str({ minLength: 1, maxLength: 500 }),
+						apiKey: str({ minLength: 1, maxLength: 500 }),
+						modelId: str({ minLength: 1, maxLength: 200 }),
+						modelName: opt(str({ maxLength: 200 })),
+					}),
+					obj({ provider: str(), modelId: str() }),
+				),
+			},
+		},
 	},
 });
 

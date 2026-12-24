@@ -1,7 +1,9 @@
 import { arr, bool, num, obj, str } from "@earendil-works/pi-schema";
-import { local, method, param, remote, sessionHost } from "@p2/app/v1";
+import { evolve, local, method, param, remote, sessionHost } from "@p2/app/v1";
 
-export const Recorded = local("p2.turn-changes-recorded", { version: 1, params: {}, members: { last: str() } });
+const failure = obj({ conversation: num(), entry: num(), message: str() });
+const RecordedV1 = local("p2.turn-changes-recorded", { version: 1, params: {}, members: { last: str() } });
+export const Recorded = evolve(RecordedV1, (e) => e.addState("failure", failure));
 const plan = obj({
 	planId: str(),
 	confirmationToken: str(),
@@ -19,7 +21,7 @@ const plan = obj({
 		}),
 	),
 });
-export const TurnChanges = remote("p2.turn-changes", {
+const TurnChangesV1 = remote("p2.turn-changes", {
 	version: 1,
 	params: { session: param.str(), conversation: param.int() },
 	hostAddress: sessionHost,
@@ -81,3 +83,11 @@ export const TurnChanges = remote("p2.turn-changes", {
 		},
 	},
 });
+
+export const TurnChanges = evolve(TurnChangesV1, (e) =>
+	e
+		.addState("owner", "failure", failure)
+		.addState("owner", "pruned", str())
+		.addMethod("owner", "previewPrune", obj({ entry: num() }), arr(str()))
+		.addMethod("owner", "prune", obj({ entry: num(), expected: arr(str()) }), obj({ count: num(), bytes: num() })),
+);

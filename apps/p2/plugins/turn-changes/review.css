@@ -7,6 +7,18 @@
 	overflow-wrap: anywhere;
 	container-type: inline-size;
 }
+.tr-status {
+	padding: var(--s3);
+}
+.tr-footer {
+	display: flex;
+	justify-content: flex-end;
+	border-top: 1px solid var(--line);
+	padding: var(--s2) var(--s3);
+}
+.tr-prune-sheet .inline-form {
+	justify-content: flex-end;
+}
 .turn-review .tr-header,
 .turn-review summary {
 	display: flex;
@@ -47,12 +59,14 @@
 .turn-review details[open] > summary .tr-chevron {
 	transform: rotate(90deg);
 }
+.tr-file-button > svg,
 .tr-file summary > svg,
 .tr-kind,
 .tr-history > summary,
 .tr-path small {
 	color: var(--muted);
 }
+.tr-file-button > svg,
 .tr-file summary > svg {
 	flex: none;
 }
@@ -114,7 +128,6 @@
 .turn-review output,
 .tr-actions,
 .tr-history > div,
-.tr-rollback,
 .tr-plan > strong {
 	display: block;
 	padding: var(--s2) var(--s3);
@@ -123,9 +136,6 @@
 	display: flex;
 	flex-wrap: wrap;
 	gap: var(--s2);
-}
-.tr-rollback {
-	text-align: right;
 }
 .turn-review button:not(.tr-header) {
 	border: 1px solid var(--line);
@@ -143,6 +153,35 @@
 .tr-plan button:disabled {
 	background: var(--hover);
 	color: var(--muted);
+}
+.turn-review.tr-status output {
+	padding: var(--s1) 0 0;
+}
+.turn-review .tr-footer button {
+	min-height: var(--row);
+	color: var(--muted);
+}
+.turn-review button.tr-file-button {
+	display: flex;
+	align-items: center;
+	gap: var(--s2);
+	width: 100%;
+	min-height: var(--row);
+	padding: var(--s2) var(--s3);
+	border: 0;
+	border-top: 1px solid var(--line);
+	border-radius: 0;
+	text-align: start;
+}
+.tr-file-button .tr-chevron {
+	transform: rotate(-90deg);
+}
+.tr-file-panel header {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--s2);
+	justify-content: space-between;
+	overflow-wrap: anywhere;
 }
 .tr-options {
 	max-height: 30vh;

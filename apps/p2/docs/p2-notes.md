@@ -157,10 +157,10 @@ npm run reload -- chat sessions       # exactly these plugins
 npm run reload -- --restart           # runtime code; wait for the replacement server
 ```
 
-The CLI uses `<data>/dev.sock`, mode 0600, protected by a separate process lock and kept alive by the supervisor
-across server restarts. It is a Unix-only channel, not an HTTP route on the proxy-facing listener; no credential
-is printed or needed in a URL. It prints the committed plugin selection or refusal reason and exits non-zero
-on failure. This is a local filesystem capability for the account, not guest filesystem isolation.
+The supervisor keeps the local control channel alive across server restarts. On Unix it uses `<data>/dev.sock`
+with mode 0600. On Windows it uses a named pipe and authenticates requests with the per-run token in
+`<data>/dev-pipe`. A separate process lock guards the channel, which runs independently of the proxy-facing
+listener. The CLI reports the committed plugin selection or refusal reason and exits non-zero on failure.
 
 The `dev-tools` plugin provides **reload_plugins** (`{}` for dirty plugins and every plugin of the user root, or
 `{"plugins":["chat","sessions"]}`), in every server mode, through the server object `PluginReload` (worker principals

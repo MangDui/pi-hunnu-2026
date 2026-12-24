@@ -131,13 +131,19 @@ export function patchFor(path: string, before: Buffer, after: Buffer, added: boo
 	return patch.length > 64000 ? `${patch.slice(0, 64000)}\n… 差异已截断` : patch;
 }
 
+/** Writes cannot proceed while a restore or another writer owns the workspace. */
+export class WorkspaceBlocked extends Error {}
+
 /** Share the same advisory lock across CLI and p2, even with separate data directories. */
-export async function workspaceLock(root: string) {
+export async function workspaceLock(
+	root: string,
+	retries: number | { retries: number; minTimeout: number; maxTimeout: number } = 0,
+) {
 	const key = join(tmpdir(), `pi-workspace-${digest(root)}`);
 	try {
-		return await lockfile.lock(key, { realpath: false, stale: 30000, retries: 0 });
+		return await lockfile.lock(key, { realpath: false, stale: 30000, retries });
 	} catch {
-		throw new Error("工作区正忙，请在其他任务结束后重试");
+		throw new WorkspaceBlocked("工作区正忙，请在其他任务结束后重试");
 	}
 }
 
@@ -154,13 +160,96 @@ export class TurnHistory {
 		return join(this.dir, "reviews", digest(this.sessionKey), `${digest(entry)}.json`);
 	}
 
+	async lockContents() {
+		return workspaceLock(this.dir, { retries: 100, minTimeout: 50, maxTimeout: 250 });
+	}
+
+	async pruneCandidates(root: string, entries: readonly string[]) {
+		const workspaceId = digest(await realpath(root));
+		const candidates: string[] = [];
+		for (const entry of entries) {
+			const review = await this.load(entry);
+			if (review?.workspaceId === workspaceId) candidates.push(entry);
+		}
+		return candidates;
+	}
+
+	async prune(root: string, entries: readonly string[], expected: readonly string[]) {
+		const releaseWorkspace = await workspaceLock(await realpath(root));
+		try {
+			const releaseContents = await this.lockContents();
+			try {
+				const candidates = await this.pruneCandidates(root, entries);
+				if (candidates.length !== expected.length || candidates.some((entry, index) => entry !== expected[index]))
+					throw new Error("恢复点已变化，请重新预览");
+				if (!candidates.length) return { count: 0, bytes: 0 };
+				return await this.removeReviews(candidates);
+			} finally {
+				await releaseContents();
+			}
+		} finally {
+			await releaseWorkspace();
+		}
+	}
+
+	private async removeReviews(entries: readonly string[]) {
+		const removed = new Set(entries.map((entry) => this.recordPath(entry)));
+		const referenced = new Set<string>();
+		const readReferences = async (dir: string, keep: (name: string) => boolean) => {
+			await walkHistory(dir, async (path, name) => {
+				if (removed.has(path) || !keep(name)) return;
+				let raw: string;
+				try {
+					raw = await readFile(path, "utf8");
+				} catch (error) {
+					if (missing(error)) return;
+					throw error;
+				}
+				const record: {
+					before?: Snapshot;
+					after?: Snapshot;
+					steps?: { current: string; target: string }[];
+					overrides?: Record<string, string>;
+				} = JSON.parse(raw);
+				for (const snapshot of [record.before, record.after]) {
+					for (const hash of Object.values(snapshot?.files ?? {})) referenced.add(hash);
+				}
+				for (const step of record.steps ?? []) {
+					referenced.add(step.current);
+					referenced.add(step.target);
+				}
+				for (const hash of Object.values(record.overrides ?? {})) referenced.add(hash);
+			});
+		};
+		await readReferences(join(this.dir, "reviews"), (name) => name.endsWith(".json"));
+		// Completed receipts answer retries using their result and authorization alone.
+		await readReferences(join(this.dir, "restore"), (name) => name === "head.json" || name === "pending.json");
+		let bytes = 0;
+		for (const path of removed) {
+			const size = (await lstat(path)).size;
+			await rm(path);
+			bytes += size;
+		}
+		await walkHistory(join(this.dir, "blobs"), async (path, name) => {
+			if (!safeId.test(name) || referenced.has(name)) return;
+			const size = (await lstat(path)).size;
+			await rm(path);
+			bytes += size;
+		});
+		return { count: removed.size, bytes };
+	}
+
 	async start(cwd: string, summary = "", recover?: (root: string) => Promise<void>) {
 		const root = await realpath(cwd);
 		if (root === parse(root).root || root === (await realpath(homedir())))
 			throw new Error("请在具体项目目录中使用改动审阅");
 		const release = await workspaceLock(root);
 		try {
-			await recover?.(root);
+			try {
+				await recover?.(root);
+			} catch (error) {
+				throw new WorkspaceBlocked(`恢复中断检查失败 · ${String(error)}`, { cause: error });
+			}
 			const before = await this.capture(root);
 			const external = new Map<string, string>();
 			// Serialize preimages so parallel calls cannot replace the first version of a file.
@@ -198,6 +287,7 @@ export class TurnHistory {
 				before,
 				taskId: randomUUID(),
 				external,
+				tracked: () => queue,
 				trackTool,
 				release,
 				summary: summary.replace(/\s+/g, " ").slice(0, 100),
@@ -235,7 +325,7 @@ export class TurnHistory {
 						excluded.test(part) ||
 						(isAbsolute(path) && part.toLowerCase() === ".pi"),
 				) ||
-			/^\.pi\/(?:agent|hf-sessions[^/]*|settings\.json)(?:\/|$)/i.test(path) ||
+			/^\.pi\/(?:agent|pi-agent|hf-sessions[^/]*|settings\.json)(?:\/|$)/i.test(path) ||
 			/^[/]{2}|[\x00-\x1f]/.test(path) ||
 			(process.platform === "win32" && target.slice(2).includes(":")) ||
 			(!isAbsolute(path) && !inside(root, target)) ||
@@ -338,7 +428,7 @@ export class TurnHistory {
 				if (
 					excluded.test(e.name) ||
 					path === this.dir ||
-					/^\.pi\/(?:agent|hf-sessions[^/]*|settings\.json)$/.test(keyOf(path))
+					/^\.pi\/(?:agent|pi-agent|hf-sessions[^/]*|settings\.json)$/.test(keyOf(path))
 				)
 					return false;
 				if (
@@ -370,7 +460,8 @@ export class TurnHistory {
 							return;
 						}
 						size += bytes.length;
-						if (size > 128 * 1024 * 1024 || content.size >= 20000) throw new Error("项目过大，请选择子目录");
+						if (size > 128 * 1024 * 1024 || content.size >= 20000)
+							throw new Error("项目超过快照上限（128 MiB 或 20,000 个文件），请选择子目录");
 						content.set(key, bytes);
 					}),
 				);
@@ -380,27 +471,22 @@ export class TurnHistory {
 		return { content, skipped, rules, size };
 	}
 
-	async finish(run: Awaited<ReturnType<TurnHistory["start"]>>, endEntryId: string, outcome: string): Promise<Review> {
+	async finish(
+		run: Awaited<ReturnType<TurnHistory["start"]>>,
+		endEntryId: string | undefined,
+		outcome: string,
+	): Promise<Review> {
+		let releaseContents: (() => Promise<void>) | undefined;
 		try {
+			await run.tracked();
 			const after = await this.capture(run.root, run.before.rules, false);
 			for (const path of run.external.values()) await this.captureExternal(after, path);
 			const skipped = new Set([...run.before.skipped, ...after.skipped]);
 			const files: Change[] = [];
-			const oldVersions = new Map<string, string>(),
-				newVersions = new Map<string, string>();
-			const all = [...after.content]
-				.filter(([path]) => !skipped.has(path))
-				.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-			for (let i = 0; i < all.length; i += 12) {
-				const batch = all.slice(i, i + 12);
-				const ids = await Promise.all(batch.map(([, bytes]) => this.save(bytes)));
-				for (const [index, [name]] of batch.entries()) newVersions.set(name, ids[index]);
-			}
 			for (const path of [...new Set([...run.before.content.keys(), ...after.content.keys()])].sort()) {
 				const old = run.before.content.get(path),
 					next = after.content.get(path);
 				if (skipped.has(path) || (old && next && old.equals(next))) continue;
-				if (old) oldVersions.set(path, await this.save(old));
 				const lines =
 					tooManyLines(old) || tooManyLines(next)
 						? undefined
@@ -420,6 +506,8 @@ export class TurnHistory {
 					truncated: !lines,
 				});
 			}
+			if (endEntryId === undefined)
+				throw new Error(files.length ? "文件已变化，但没有可关联的持久化回复" : "没有可关联的持久化回复");
 			const review: Review = {
 				version: 1,
 				workspaceId: digest(run.root),
@@ -430,6 +518,23 @@ export class TurnHistory {
 				files,
 				skipped: [...skipped].sort(),
 			};
+			if (!files.length) return review;
+			const oldVersions = new Map<string, string>(),
+				newVersions = new Map<string, string>();
+			releaseContents = await this.lockContents();
+			// A workspace restore needs even the files this reply left untouched.
+			const all = [...after.content]
+				.filter(([path]) => !skipped.has(path))
+				.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+			for (let i = 0; i < all.length; i += 12) {
+				const batch = all.slice(i, i + 12);
+				const ids = await Promise.all(batch.map(([, bytes]) => this.save(bytes)));
+				for (const [index, [name]] of batch.entries()) newVersions.set(name, ids[index]);
+			}
+			for (const { path } of files) {
+				const old = run.before.content.get(path);
+				if (old) oldVersions.set(path, await this.save(old));
+			}
 			const record: StoredReview = {
 				...review,
 				before: { files: Object.fromEntries(oldVersions), skipped: review.skipped },
@@ -441,7 +546,11 @@ export class TurnHistory {
 			await publish(this.recordPath(endEntryId), JSON.stringify(record));
 			return review;
 		} finally {
-			await run.release();
+			try {
+				await releaseContents?.();
+			} finally {
+				await run.release();
+			}
 		}
 	}
 
@@ -470,5 +579,17 @@ export class TurnHistory {
 		};
 		const [before, after] = await Promise.all([read(record.before), read(record.after)]);
 		return patchFor(file.path, before, after, file.kind === "added", file.kind === "deleted");
+	}
+}
+
+async function walkHistory(dir: string, visit: (path: string, name: string) => Promise<void>) {
+	const entries = await readdir(dir, { withFileTypes: true }).catch((error: unknown) => {
+		if (missing(error)) return [];
+		throw error;
+	});
+	for (const entry of entries) {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) await walkHistory(path, visit);
+		if (entry.isFile()) await visit(path, entry.name);
 	}
 }

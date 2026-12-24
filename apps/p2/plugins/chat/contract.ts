@@ -5,6 +5,7 @@ import {
 	AttachmentSchema,
 	EntriesPageSchema,
 	EntriesQuerySchema,
+	evolve,
 	keyedRegistry,
 	literal,
 	local,
@@ -221,7 +222,7 @@ export const Conversation = local("p2.conversation", {
  * A conversation as a principal sees it: viewers read, participants also send, stop and configure (owner), compact,
  * abort compaction, restore their own queued inputs and (owner) reset the context.
  */
-export const Chat = remote("p2.chat", {
+const ChatV6 = remote("p2.chat", {
 	/**
 	 * 2: `configure` takes only known thinking levels; `send` refuses blank text without attachments.
 	 * 3: `model` state; `compact`, `abortCompaction`, `reset` and `dequeueOwn`.
@@ -271,6 +272,11 @@ export const Chat = remote("p2.chat", {
 	},
 });
 
+const TargetedSendSchema = obj({ ...propertiesOf(SendSchema), target: opt(literal("agent")) });
+
+/** Web's task composer explicitly targets the agent even while the discussion is open. */
+export const Chat = evolve(ChatV6, (e) => e.args("send", TargetedSendSchema));
+
 /**
  * Each response of a conversation's active range with its cost, for whoever may view it (the cost sheet: a client's
  * view holds only a window).
@@ -298,7 +304,7 @@ export const ChatImages = remote("p2.chat-images", {
 });
 
 /** What a participant sent, with the server-stamped author, as `Chat.send` hands it to a router. */
-export type RoutedSend = Omit<Static<typeof SendSchema>, "attachments"> & {
+export type RoutedSend = Omit<Static<typeof TargetedSendSchema>, "attachments"> & {
 	readonly conversation: number;
 	readonly author: Author;
 	readonly attachments: readonly string[];

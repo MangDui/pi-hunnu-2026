@@ -141,11 +141,30 @@ function sampleOf(schema: unknown): unknown {
 // Tests set P2_FAKE_REQUESTS (via workerEnv) to a file that receives each request's messages as one JSON line.
 export function createFakeModels(options: CreateModelsOptions = {}) {
 	const requests = process.env.P2_FAKE_REQUESTS;
+	const modelLog = process.env.P2_FAKE_MODEL_LOG;
 	const models = createModels(options);
-	const faux = fauxProvider({ api: "p2-faux", tokensPerSecond: 200, tokenSize: { min: 4, max: 4 } });
+	const extraModels = (process.env.P2_FAKE_MODELS ?? "")
+		.split(",")
+		.map((id) => id.trim())
+		.filter(Boolean);
+	const faux = fauxProvider({
+		api: "p2-faux",
+		tokensPerSecond: 200,
+		tokenSize: { min: 4, max: 4 },
+		...(extraModels.length
+			? {
+					models: extraModels.map((id) => ({
+						id,
+						name: id === "faux-1" ? "Faux Model" : `Faux Model ${id}`,
+						reasoning: false,
+					})),
+				}
+			: {}),
+	});
 	models.setProvider({
 		...faux.provider,
 		streamSimple(model, context, options) {
+			if (modelLog) appendFileSync(modelLog, `${JSON.stringify({ provider: model.provider, modelId: model.id })}\n`);
 			if (requests) {
 				const messages = context.messages.map((message) => ({
 					role: message.role,
@@ -161,6 +180,95 @@ export function createFakeModels(options: CreateModelsOptions = {}) {
 			faux.appendResponses([
 				(transcript) => {
 					const text = userText(transcript.messages.findLast((message) => message.role === "user"));
+					const lastMessage = transcript.messages.findLast((message) => message.role !== "system");
+					if (text.startsWith("PI_PLAN_QUESTIONS\n")) {
+						return fauxAssistantMessage([
+							fauxText(
+								JSON.stringify({
+									questions: [
+										{
+											id: "scope",
+											question: "这次要实现哪些范围？",
+											options: ["只做必要部分", "同时调整相关界面", "暂不限定范围"],
+											multi: false,
+										},
+									],
+								}),
+							),
+						]);
+					}
+					if (text.startsWith("PI_PLAN_STEPS\n")) {
+						const input = JSON.parse(text.slice("PI_PLAN_STEPS\n".length)) as {
+							task?: string;
+							requirement?: { title?: string };
+						};
+						const task = input.task ?? input.requirement?.title ?? "任务";
+						return fauxAssistantMessage([
+							fauxText(
+								JSON.stringify({
+									title: `计划：${task.split(/\r?\n/)[0]?.slice(0, 50)}`,
+									steps: [
+										{ title: "分析现状", detail: "检查相关文件和约束。", expectedFiles: [] },
+										{ title: "实现改动", detail: task, expectedFiles: ["planned-result.txt"] },
+										{ title: "验证结果", detail: "核对验收条件并运行相关检查。", expectedFiles: [] },
+									],
+								}),
+							),
+						]);
+					}
+					if (text.startsWith("PI_SKILL_RECOMMEND\n")) {
+						const input = JSON.parse(text.slice("PI_SKILL_RECOMMEND\n".length)) as {
+							task?: string;
+							catalog?: { name: string; source: string; description: string }[];
+						};
+						const task = (input.task ?? "").toLowerCase();
+						const matches = (input.catalog ?? [])
+							.filter(
+								(skill) =>
+									task.includes(skill.name.toLowerCase()) ||
+									skill.description
+										.toLowerCase()
+										.split(/[\s，。、,.;:]+/)
+										.some((word) => word.length >= 4 && task.includes(word)),
+							)
+							.slice(0, 5)
+							.map((skill) => ({
+								name: skill.name,
+								reason: "技能说明与任务匹配",
+								steps: ["在相关步骤开始前选用"],
+							}));
+						return fauxAssistantMessage([fauxText(JSON.stringify({ recommendations: matches }))]);
+					}
+					if (text.startsWith('{"discussionRequest"')) {
+						if (lastMessage?.role === "toolResult") {
+							const result = lastMessage.content
+								.flatMap((part) => (part.type === "text" ? [part.text] : []))
+								.join("");
+							return fauxAssistantMessage([fauxText(`读取结果：${result.slice(0, 120)}`)]);
+						}
+						const request = (
+							JSON.parse(text) as { discussionRequest: { question: string; projectRead: boolean } }
+						).discussionRequest;
+						const read = /^(?:read|读取)\s+(.+)$/i.exec(request.question.trim());
+						if (read?.[1])
+							return fauxAssistantMessage([fauxToolCall("read_project_file", { path: read[1].trim() })], {
+								stopReason: "toolUse",
+							});
+						return fauxAssistantMessage([fauxText(`Echo: ${request.question}`)]);
+					}
+					if (text.includes("你正在执行已经确认的项目计划")) {
+						if (lastMessage?.role === "toolResult") return fauxAssistantMessage([fauxText("步骤完成。")]);
+						const step = /当前只执行第 (\d+)\/(\d+) 步：([^\n]+)/.exec(text);
+						if (step?.[1] === "2") {
+							const file = /[A-Za-z0-9_-]+\.(?:txt|md|json|ts|tsx)/.exec(text)?.[0];
+							if (file)
+								return fauxAssistantMessage(
+									[fauxToolCall("write", { path: file, content: "planned change\n" })],
+									{ stopReason: "toolUse" },
+								);
+						}
+						return fauxAssistantMessage([fauxText(`完成第 ${step?.[1] ?? "?"} 步。`)]);
+					}
 					// A one-shot agent answers a small value matching its schema, unless its task is a `json …` or `slow…`
 					// test prompt (exact answers, retries with non-JSON echoes, a long stream to stop).
 					const schema = oneShotSchema(transcript.messages);

@@ -1,26 +1,31 @@
-// Chat mode in the browser: the composer's "Chat" chip, and chat entries in the transcript. While chat mode is on, a
-// second chip shows how the agent is mentioned (`@pi`); the owner taps it to rename the agent for this conversation
-// (what people type after `@`, and what voice mode listens for).
+// Web Chat mode opens a team discussion beside the agent's task composer.
 
 import { BACKGROUND_CONTEXT, contribute, defineFacet } from "@p2/app/v1";
 import {
+	closePanel,
+	getNavigation,
+	openPanel,
 	Sheet,
+	SidePanel,
 	Slots,
+	useCanWrite,
 	useComposerState,
 	useObject,
 	useOptimisticCall,
 	useReadable,
 	useRoute,
+	useSidePanelShown,
 	useStatus,
 } from "@p2/app/v1/web";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { TranscriptEntries } from "../chat/contract.ts";
 import { ChatMode, DEFAULT_AGENT_NAME, mentionToken } from "./contract.ts";
+import { DiscussionPanel } from "./discussion-panel.tsx";
 import { CHAT_ENTRY_DISPLAYS } from "./display.ts";
+import { PlanPanel } from "./plan-panel.tsx";
 import "./style.css";
 
-const hint = (name: string) =>
-	`Chat mode: messages go to the people in this session, not to ${name}. Mention ${mentionToken(name)} (or say "${name}") to ask ${name}; it then reads the chat since its last answer.`;
+const PANEL = "team-chat";
 
 /** One word, as typed after `@` and spoken: letters, digits, `_` and `-`, starting with a letter (AgentNameSchema). */
 const VALID_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
@@ -88,61 +93,56 @@ function ChatModeChip() {
 	const { session } = route;
 	const mode = useObject(ChatMode, session ? { session, conversation: route.conversation ?? 1 } : undefined);
 	const live = useStatus(mode) === "live";
-	const waiting = useReadable(mode?.waiting) ?? 0;
-	const { setCanReply, setReplyTo, setMentionName, fail } = useComposerState();
+	const { fail } = useComposerState();
 	// The switch and the name flip at the tap; the state that arrives with the answer replaces the guess.
-	const [{ enabled, name }, guess] = useOptimisticCall<Shown, Partial<Shown>>(
+	const [{ enabled, name }, guess, pending] = useOptimisticCall<Shown, Partial<Shown>>(
 		{ enabled: useReadable(mode?.enabled) ?? false, name: useReadable(mode?.name) ?? DEFAULT_AGENT_NAME },
 		(shown, change) => ({ ...shown, ...change }),
 		fail,
 	);
 	const [renaming, setRenaming] = useState(false);
-	const label = enabled && waiting ? `Chat · ${waiting}` : "Chat";
-	// Replies belong to chat mode: the transcript offers them while it is on, and the composer offers the mention.
-	const replies = live && enabled;
-	useEffect(() => {
-		setCanReply(replies);
-		if (!replies) setReplyTo(undefined);
-		return () => setCanReply(false);
-	}, [replies, setCanReply, setReplyTo]);
-	useEffect(() => {
-		setMentionName(name);
-		return () => setMentionName(DEFAULT_AGENT_NAME);
-	}, [name, setMentionName]);
 	if (!mode || !live) return null;
-	const title = hint(name);
-	if (mode.variant !== "owner")
-		return enabled ? (
-			<>
-				<span className="chip on chat-mode" title={title}>
-					{label}
-				</span>
-				<span className="chip chat-mode-name" title={title}>
-					{mentionToken(name)}
-				</span>
-			</>
-		) : null;
+	if (mode.variant !== "owner") return enabled ? <OpenDiscussion /> : null;
 	return (
 		<>
 			<button
 				type="button"
 				className={`chip toggle chat-mode ${enabled ? "on" : ""}`}
 				aria-pressed={enabled}
-				title={title}
-				onClick={() => guess({ enabled: !enabled }, () => mode.set({ enabled: !enabled }, BACKGROUND_CONTEXT))}
+				disabled={pending}
+				title="开启或关闭组员聊天"
+				onClick={() =>
+					guess({ enabled: !enabled }, async () => {
+						await mode.set({ enabled: !enabled }, BACKGROUND_CONTEXT);
+						const current = getNavigation().route;
+						if (current.session !== session || current.conversation !== route.conversation) return;
+						if (!enabled) openPanel(PANEL);
+						else if (current.panel === PANEL) closePanel();
+					})
+				}
 			>
-				{label}
+				Chat
+			</button>
+			<button
+				type="button"
+				className="chip"
+				onClick={() => (route.panel === "plan" ? closePanel() : openPanel("plan"))}
+			>
+				Plan
 			</button>
 			{enabled && (
-				<button
-					type="button"
-					className="chip chat-mode-name"
-					title={`Mentioned as ${mentionToken(name)}: rename`}
-					aria-label={`Agent name ${name}. Rename`}
-					onClick={() => setRenaming(true)}
-				>
-					{mentionToken(name)}
-				</button>
+				<>
+					<OpenDiscussion />
+					<button
+						type="button"
+						className="chip chat-mode-name"
+						title={`Mentioned as ${mentionToken(name)}: rename`}
+						aria-label={`Agent name ${name}. Rename`}
+						onClick={() => setRenaming(true)}
+					>
+						{mentionToken(name)}
+					</button>
+				</>
 			)}
 			{renaming && (
 				<NameSheet
@@ -155,9 +155,61 @@ function ChatModeChip() {
 	);
 }
 
+function OpenDiscussion() {
+	const open = useRoute().panel === PANEL;
+	return (
+		<button
+			type="button"
+			className="chip on"
+			aria-pressed={open}
+			onClick={() => (open ? closePanel() : openPanel(PANEL))}
+		>
+			组员聊天
+		</button>
+	);
+}
+
+function ReadOnlyDiscussionButton() {
+	const { session, conversation } = useRoute();
+	const canWrite = useCanWrite(session);
+	const mode = useObject(ChatMode, session && !canWrite ? { session, conversation } : undefined);
+	const enabled = useReadable(mode?.enabled);
+	return enabled ? <OpenDiscussion /> : null;
+}
+
+function DiscussionContent() {
+	const { session, conversation, panel } = useRoute();
+	const shown = useSidePanelShown();
+	const open = Boolean(session && shown && panel === PANEL);
+	const mode = useObject(ChatMode, session && open ? { session, conversation } : undefined);
+	const enabled = useReadable(mode?.enabled);
+	const name = useReadable(mode?.name) ?? DEFAULT_AGENT_NAME;
+	if (session && shown && panel === "plan")
+		return (
+			<SidePanel title="计划" className="team-chat" testId="plan-panel" onClose={closePanel}>
+				<div className="team-chat-scroll">
+					<PlanPanel
+						key={`${session}:${conversation}`}
+						session={session}
+						conversation={conversation}
+						canEdit
+						requirements={[]}
+					/>
+				</div>
+			</SidePanel>
+		);
+	return session && open && enabled ? (
+		<DiscussionPanel key={`${session}:${conversation}`} session={session} conversation={conversation} name={name} />
+	) : null;
+}
+
 export default defineFacet((host) => {
 	contribute(host, "p2.chat-mode-web", (self) => {
-		self.contribute(Slots, { "composer:chat-mode": ChatModeChip });
+		self.contribute(Slots, {
+			"composer:chat-mode": ChatModeChip,
+			"chat-panel:team-chat": DiscussionContent,
+			"topbar-start:team-chat": ReadOnlyDiscussionButton,
+		});
 		self.contribute(TranscriptEntries, CHAT_ENTRY_DISPLAYS);
 	});
 });

@@ -16,7 +16,13 @@ function branch(ctx: ExtensionContext) {
 	};
 }
 
-async function confirmPlan(pi: ExtensionAPI, ctx: ExtensionContext, service: RestoreService, request: RestoreRequest) {
+async function confirmPlan(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	service: RestoreService,
+	request: RestoreRequest,
+	guard?: RestoreGuard,
+) {
 	const plan = await service.preview(branch(ctx), request);
 	if (!plan.steps.length) {
 		await ctx.ui.select("文件已是目标状态，无需恢复。", ["关闭"]);
@@ -53,9 +59,11 @@ async function confirmPlan(pi: ExtensionAPI, ctx: ExtensionContext, service: Res
 		))
 	)
 		return;
-	const result = await service.execute(branch(ctx), plan.planId, plan.confirmationToken, randomUUID(), () => {
-		if (!ctx.isIdle() || !ctx.isProjectTrusted()) throw new Error("任务正忙或项目不受信任");
-	});
+	const execute = () =>
+		service.execute(branch(ctx), plan.planId, plan.confirmationToken, randomUUID(), () => {
+			if (!ctx.isIdle() || !ctx.isProjectTrusted()) throw new Error("任务正忙或项目不受信任");
+		});
+	const result = await (guard ? guard(execute) : execute());
 	pi.events.emit("workspaceRestored", result);
 	pi.sendMessage(
 		{
@@ -80,7 +88,7 @@ async function showEmptyReview(ctx: ExtensionContext, message: string) {
 }
 
 export default function turnChanges(pi: ExtensionAPI) {
-	let pending: Awaited<ReturnType<TurnHistory["start"]>> | undefined;
+	let pending: ReturnType<RestoreService["track"]> | undefined;
 	let reason: string | undefined;
 	let active = false;
 	let lastEntry: string | undefined;
@@ -95,7 +103,7 @@ export default function turnChanges(pi: ExtensionAPI) {
 		lastEntry = undefined;
 		reason = undefined;
 	});
-	pi.on("before_agent_start", async (event, ctx) => {
+	pi.on("before_agent_start", (event, ctx) => {
 		if (active) return;
 		active = true;
 		reason = undefined;
@@ -108,46 +116,103 @@ export default function turnChanges(pi: ExtensionAPI) {
 			reason = "请先信任该项目，再执行新任务以记录改动。";
 			return;
 		}
-		try {
-			pending = await new RestoreService(history(ctx)).start(
-				ctx.cwd,
-				event.messageType === "user" ? event.prompt : "",
-			);
-		} catch (error) {
-			reason = String(error);
-		}
+		pending = new RestoreService(history(ctx)).track(ctx.cwd, event.messageType === "user" ? event.prompt : "");
 	});
 	pi.on("tool_call", async (event) => {
-		if (reason && /工作区正忙|未完成恢复|恢复中断/.test(reason)) return { block: true, reason };
-		await pending?.trackTool(event.toolName, event.input);
+		if (!pending) return;
+		if (
+			["read", "grep", "find", "ls"].includes(event.toolName) &&
+			pi.getAllTools().some((tool) => tool.name === event.toolName && tool.sourceInfo.source === "builtin")
+		)
+			return;
+		const block = await pending.beforeTool(event.toolName, event.input);
+		if (block) return { block: true, reason: block };
 	});
 	pi.on("turn_end", (event) => {
 		lastEntry = event.messageEntryId;
 	});
 	pi.on("agent_settled", async (event, ctx) => {
 		try {
-			if (!pending) return;
+			if (!pending?.started) return;
 			const answer = ctx.sessionManager
 				.getBranch()
 				.findLast((e) => e.type === "message" && e.message.role === "assistant" && e.id === lastEntry);
-			if (!answer || !ctx.sessionManager.getSessionFile()) {
-				await pending.release();
-				reason = "本次没有可持久化的回复，未保存改动。";
-				return;
-			}
+
 			const outcome = event.aborted
 				? "aborted"
-				: answer.type === "message" && answer.message.role === "assistant" && answer.message.stopReason === "error"
+				: answer?.type === "message" && answer.message.role === "assistant" && answer.message.stopReason === "error"
 					? "failed"
 					: "completed";
-			await history(ctx).finish(pending, answer.id, outcome);
+			const review = await pending.finish(ctx.sessionManager.getSessionFile() ? answer?.id : undefined, outcome);
+			if (!review) return;
+			if (ctx.mode === "tui") {
+				const hint = review.files.length
+					? `本次改动 ${review.files.length} 个文件 · /turn-changes 查看差异或回退`
+					: "";
+				const skipped = review.skipped.length;
+				if (skipped) {
+					const warning = `有 ${skipped} 个文件未存档，无法回退（单文件上限 10 MiB，仅支持普通文本文件）`;
+					ctx.ui.notify(hint ? `${hint} · ${warning}` : warning, "warning");
+				} else if (hint) {
+					ctx.ui.notify(hint, "info");
+				}
+			}
 		} catch (error) {
-			reason = String(error);
-			ctx.ui.notify(`改动审阅失败 ${reason}`, "warning");
+			reason = `本轮未建立恢复点，无法回退 · ${String(error)}`;
+			ctx.ui.notify(reason, "warning");
 		} finally {
 			active = false;
 			pending = undefined;
 		}
+	});
+	pi.registerCommand("prune-checkpoints", {
+		description: "清除所选回复之前的恢复点",
+		handler: async (_, ctx) => {
+			if (active || !ctx.isIdle() || !ctx.hasUI || !ctx.isProjectTrusted())
+				return ctx.ui.notify("请在已信任项目的空闲交互界面使用。", "warning");
+			try {
+				const current = branch(ctx);
+				const leaf = ctx.sessionManager.getLeafId();
+				const labels = ctx.sessionManager.getBranch().flatMap((entry) => {
+					if (entry.type !== "message" || entry.message.role !== "assistant") return [];
+					const summary = entry.message.content
+						.flatMap((part) => (part.type === "text" ? [part.text] : []))
+						.join(" ")
+						.replace(/\s+/g, " ")
+						.slice(0, 80);
+					return [
+						stripVTControlCharacters(`${new Date(entry.timestamp).toLocaleString()} · ${entry.id} · ${summary}`),
+					];
+				});
+				if (labels.length < 2) return ctx.ui.notify("当前分支没有可清除的更早恢复点。", "info");
+				const choice = await ctx.ui.select("选择要保留的回复 · 仅清除该回复之前的恢复点", labels);
+				if (!choice) return;
+				const currentIds = new Set(ctx.sessionManager.getBranch().map((entry) => entry.id));
+				const shared = new Set<string>();
+				for (const entry of ctx.sessionManager.getEntries().reverse()) {
+					if ((!currentIds.has(entry.id) || shared.has(entry.id)) && entry.parentId) shared.add(entry.parentId);
+				}
+				const cutoff = labels.indexOf(choice);
+				if (cutoff < 0) return;
+				const earlier = current.entries.slice(0, cutoff).filter((entry) => !shared.has(entry));
+				const store = history(ctx);
+				const candidates = await store.pruneCandidates(current.cwd, earlier);
+				if (!candidates.length) return ctx.ui.notify("没有可清除的更早恢复点。", "info");
+				if (
+					!(await ctx.ui.confirm(
+						`永久清除 ${candidates.length} 个恢复点？`,
+						"所选回复及之后的恢复点、聊天记录和当前文件将保留。",
+					))
+				)
+					return;
+				if (active || !ctx.isIdle() || !ctx.isProjectTrusted() || ctx.sessionManager.getLeafId() !== leaf)
+					throw new Error("会话已变化，请重新选择回复");
+				const result = await store.prune(current.cwd, earlier, candidates);
+				ctx.ui.notify(`已清除 ${result.count} 个恢复点 · 释放 ${result.bytes.toLocaleString()} 字节`, "info");
+			} catch (error) {
+				ctx.ui.notify(String(error), "error");
+			}
+		},
 	});
 	pi.registerCommand("restore-files", {
 		description: "恢复到当前分支某次回复后的文件状态",
@@ -211,7 +276,10 @@ export default function turnChanges(pi: ExtensionAPI) {
 				.findLast((e) => e.type === "message" && e.message.role === "assistant");
 			const review = answer && (await store.load(answer.id));
 			if (!review) {
-				await showEmptyReview(ctx, "当前回复没有改动记录。");
+				await showEmptyReview(
+					ctx,
+					answer && answer.id === lastEntry ? "本次任务在审阅范围内没有文件改动。" : "当前回复没有改动记录。",
+				);
 				return;
 			}
 			const note = review.skipped.length ? `（跳过 ${review.skipped.length} 个不支持的文件或链接）` : "";
@@ -250,4 +318,24 @@ export default function turnChanges(pi: ExtensionAPI) {
 			}
 		},
 	});
+}
+type RestoreGuard = (execute: () => ReturnType<RestoreService["execute"]>) => ReturnType<RestoreService["execute"]>;
+
+/** Open the exact reply's existing checkpoint without substituting a newer turn. */
+export async function reviewPlanStep(pi: ExtensionAPI, ctx: ExtensionContext, entry: string, guard: RestoreGuard) {
+	if (!ctx.isIdle() || !ctx.isProjectTrusted() || !branch(ctx).entries.includes(entry))
+		throw new Error("请在生成此恢复点的受信任空闲会话中操作");
+	const store = history(ctx);
+	const record = await store.load(entry);
+	if (!record) throw new Error("本步没有恢复点或已清理");
+	const restore = "预览恢复到此步骤";
+	const labels = record.files.map((f) => stripVTControlCharacters(f.path));
+	for (;;) {
+		const pick = await ctx.ui.select("查看步骤差异或恢复文件", [...labels, restore, "返回"]);
+		if (!pick || pick === "返回") return;
+		if (pick === restore)
+			return confirmPlan(pi, ctx, new RestoreService(store), { entry, scope: "workspace", fileIds: [] }, guard);
+		const file = record.files[labels.indexOf(pick)];
+		if (file) await ctx.ui.editor("文件差异", stripVTControlCharacters(await store.diff(entry, file.fileId)));
+	}
 }
